@@ -342,6 +342,26 @@ function _module_desktops_rockchip_multimedia() {
 # resolution, same as module_desktop_branding.
 #
 #
+# HiDPI panel (wider than 1920 px): double the greeter and Xfce scale.
+# armbian-firstlogin does this for images. A desktop installed after
+# the first login needs it here. Not in build mode: /sys shows the
+# build host there.
+#
+function _module_desktops_hidpi() {
+	local width xsettings=/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml
+	width=$(cut -d, -f1 /sys/class/graphics/fb0/virtual_size 2> /dev/null)
+	[[ "$width" =~ ^[0-9]+$ ]] && (( width > 1920 )) || return 0
+
+	if [[ -f /etc/lightdm/slick-greeter.conf ]] &&
+		! grep -q '^enable-hidpi *= *on' /etc/lightdm/slick-greeter.conf; then
+		echo "enable-hidpi = on" >> /etc/lightdm/slick-greeter.conf
+	fi
+	if [[ -f "$xsettings" ]]; then
+		sed -i 's|\(name="WindowScalingFactor" type="int" value="\)[0-9]*"|\12"|' "$xsettings"
+	fi
+}
+
+#
 # Wire fprintd into PAM so fingerprint login / sudo / screen-unlock
 # works as soon as the user enrols a finger. libpam-fprintd installs
 # the PAM module but does NOT enable it by default - pam-auth-update
@@ -369,13 +389,32 @@ function _module_desktops_configure_fprintd() {
 	DEBIAN_FRONTEND=noninteractive pam-auth-update --enable fprintd 2> /dev/null || true
 }
 
+# Do not hold up the boot for services that the login screen does not need.
+# intel_lpmd (Type=dbus) takes about 4 s to get on D-Bus, and multi-user.target
+# waits for it. It still starts at boot, without the wait.
+function _module_desktops_configure_boot_services() {
+	if [[ -f /usr/lib/systemd/system/intel_lpmd.service ]]; then
+		mkdir -p /etc/systemd/system/intel_lpmd.service.d
+		cat > /etc/systemd/system/intel_lpmd.service.d/zz-armbian-no-wait.conf <<- EOF
+			# Written by armbian-config: do not hold up the boot until intel_lpmd is on D-Bus.
+			[Service]
+			Type=exec
+		EOF
+	fi
+}
+
 #
 # profile-sync-daemon (psd) copies the browser profiles back to disk when
 # the user session stops. Ubuntu's systemd caps that stop at 5 s
 # (user@.service.d/timeout.conf) and kills a longer copy-back, so the
 # profiles go through crash recovery at the next login. Raise the cap to
 # 60 s where that Ubuntu file exists; Debian keeps its 120 s default.
-# The "zz-" name sorts after Ubuntu's timeout.conf. See configng#1072.
+# armbian-hyprland-shell (Omarchy) ships a 5 s cap too: 10-faster-shutdown.conf.
+# The "zz-" name sorts after both. See configng#1072.
+#
+# psd is enabled for all users. Do not run it for system users such as
+# the display manager's greeter: they have no browser profiles, and psd
+# delays their session start and stop.
 #
 # _module_desktops_configure_psd <mode> [user]
 #   With a user: psd 6.x mounts its overlays through psd-overlay-helper as
@@ -386,7 +425,18 @@ function _module_desktops_configure_psd() {
 	local mode="${1:-}" user="${2:-}"
 	command -v psd > /dev/null 2>&1 || return 0
 
-	if [[ -f /usr/lib/systemd/system/user@.service.d/timeout.conf ]]; then
+	local unit
+	for unit in psd.service psd-resync.service; do
+		mkdir -p "/etc/systemd/user/${unit}.d"
+		cat > "/etc/systemd/user/${unit}.d/zz-armbian-real-users.conf" <<- EOF
+			# Written by armbian-config: system users have no browser profiles.
+			[Unit]
+			ConditionUser=!@system
+		EOF
+	done
+
+	if [[ -f /usr/lib/systemd/system/user@.service.d/timeout.conf ||
+		-f /etc/systemd/system/user@.service.d/10-faster-shutdown.conf ]]; then
 		mkdir -p /etc/systemd/system/user@.service.d
 		cat > /etc/systemd/system/user@.service.d/zz-armbian-psd-timeout.conf <<- EOF
 			# Written by armbian-config: psd copies browser profiles back at logout.
@@ -1081,6 +1131,9 @@ function module_desktops() {
 				if [[ "$mode" == "build" ]]; then
 					srv_disable "$DESKTOP_DM" 2>/dev/null || true
 					srv_disable display-manager 2>/dev/null || true
+					# A display manager without [Install] (cosmic-greeter)
+					# links itself here. systemctl disable keeps that link.
+					rm -f /etc/systemd/system/display-manager.service
 					srv_disable psd.service 2>/dev/null || true
 				fi
 			fi
@@ -1166,6 +1219,9 @@ function module_desktops() {
 			# Give psd time to copy the browser profiles back at logout.
 			_module_desktops_configure_psd "$mode"
 
+			# intel_lpmd: no wait at boot.
+			_module_desktops_configure_boot_services
+
 			# Wire up the Rockchip 3D + multimedia stack on
 			# rk3588-family / vendor-kernel boards: panthor-gpu DT
 			# overlay (Mesa GBM path), and — on noble — the
@@ -1194,6 +1250,8 @@ function module_desktops() {
 					_module_desktops_configure_psd "$mode" "$user"
 					touch "${user_home}/.activate_psd"
 				fi
+
+				_module_desktops_hidpi
 
 				# update skel to existing users
 				module_update_skel install
@@ -1443,7 +1501,13 @@ function module_desktops() {
 			# Drop the psd stop timeout and sudoers drop-ins written by
 			# _module_desktops_configure_psd.
 			rm -f /etc/systemd/system/user@.service.d/zz-armbian-psd-timeout.conf /etc/sudoers.d/armbian-psd \
-				/etc/sudoers.d/armbian-firstlogin-psd
+				/etc/sudoers.d/armbian-firstlogin-psd \
+				/etc/systemd/user/psd.service.d/zz-armbian-real-users.conf \
+				/etc/systemd/user/psd-resync.service.d/zz-armbian-real-users.conf
+			rmdir /etc/systemd/user/psd.service.d /etc/systemd/user/psd-resync.service.d 2> /dev/null || true
+			# The intel_lpmd drop-in of _module_desktops_configure_boot_services.
+			rm -f /etc/systemd/system/intel_lpmd.service.d/zz-armbian-no-wait.conf
+			rmdir /etc/systemd/system/intel_lpmd.service.d 2> /dev/null || true
 			# Older installs appended the psd grant to /etc/sudoers.
 			if grep -qs 'NOPASSWD: /usr/bin/psd-overlay-helper$' /etc/sudoers; then
 				local sudoers_tmp
@@ -1549,6 +1613,22 @@ function module_desktops() {
 						echo "Session=${DESKTOP_SESSION}.desktop" >> /etc/sddm.conf.d/autologin.conf
 					fi
 				;;
+				cosmic-greeter)
+					# greetd starts [initial_session] once per boot. The package
+					# config stays unchanged: a drop-in points greetd to a copy.
+					{
+						cat /etc/greetd/cosmic-greeter.toml
+						printf '\n[initial_session]\ncommand = "start-cosmic"\nuser = "%s"\n' "$user"
+					} > /etc/greetd/armbian-autologin.toml
+					mkdir -p /etc/systemd/system/cosmic-greeter.service.d
+					printf '[Service]\nExecStart=\nExecStart=greetd --config /etc/greetd/armbian-autologin.toml\n' \
+						> "/etc/systemd/system/cosmic-greeter.service.d/armbian-autologin.conf"
+					systemctl daemon-reload 2>/dev/null || true
+					# The marker of the first greetd start in this boot. Stop greetd
+					# first: a starting greetd can write the marker again.
+					_desktop_in_container || systemctl stop display-manager 2>/dev/null || true
+					rm -f /run/greetd.run
+				;;
 				lightdm)
 					# map DE name to actual xsession file in /usr/share/xsessions/
 					local session="$de"
@@ -1582,6 +1662,10 @@ function module_desktops() {
 				;;
 				sddm)    rm -f /etc/sddm.conf.d/autologin.conf ;;
 				lightdm) rm -f /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf ;;
+				cosmic-greeter)
+					rm -f /etc/systemd/system/cosmic-greeter.service.d/armbian-autologin.conf /etc/greetd/armbian-autologin.toml
+					systemctl daemon-reload 2>/dev/null || true
+				;;
 			esac
 			_desktop_in_container || srv_restart display-manager 2>/dev/null || true
 		;;
@@ -1606,6 +1690,7 @@ function module_desktops() {
 				;;
 				sddm)    [[ -f /etc/sddm.conf.d/autologin.conf ]] && return 0 ;;
 				lightdm) [[ -f /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf ]] && return 0 ;;
+				cosmic-greeter) [[ -f /etc/systemd/system/cosmic-greeter.service.d/armbian-autologin.conf ]] && return 0 ;;
 			esac
 			return 1
 		;;
@@ -1950,6 +2035,11 @@ _module_desktops_change_tier() {
 			if [[ ${#ACTUALLY_INSTALLED[@]} -gt 0 ]]; then
 				mkdir -p /etc/armbian/desktop
 				printf '%s\n' "${ACTUALLY_INSTALLED[@]}" >> "/etc/armbian/desktop/${de}.packages"
+			fi
+			# Configure the new packages, as an install does (for example the
+			# COSMIC Store backends at the mid tier).
+			if [[ -f "${desktops_dir}/postinst/${de}.sh" ]]; then
+				bash "${desktops_dir}/postinst/${de}.sh" || true
 			fi
 		fi
 	else
