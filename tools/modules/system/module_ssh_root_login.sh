@@ -66,7 +66,8 @@ PermitRootLogin ${value}" || { rm -f "${backup}"; return 1; }
 		fi
 		rm -f "${backup}"
 		# srv_restart hides the result. Inside a container there is no restart.
-		if _srv_system_running && ! systemctl restart ssh; then
+		# Pivuan (sysvinit): the init script, through service.
+		if _srv_system_running && ! { if _srv_is_systemd; then systemctl restart ssh; else _srv_sysv_service restart ssh; fi; }; then
 			echo "Error: the SSH service did not restart"
 			return 1
 		fi

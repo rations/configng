@@ -556,12 +556,12 @@ function module_memory () {
 								if ! _memory_zram_swaps_off; then
 									dialog_msgbox "Warning" \
 										"Cannot turn off the ZRAM swap: not enough free memory.\n\nThe new settings apply at the next reboot." 11 70
-								elif systemctl restart armbian-zram-config && systemctl is-active --quiet armbian-zram-config; then
+								elif srv_restart armbian-zram-config && srv_active armbian-zram-config; then
 									dialog_msgbox "Success" \
 										"ZRAM service restarted successfully.\n\nNew settings are now active." 11 70
 								else
 									dialog_msgbox "Warning" \
-										"ZRAM service may not have restarted properly.\n\nCheck 'systemctl status armbian-zram-config'" 11 70
+										"ZRAM service may not have restarted properly.\n\nCheck $(_srv_is_systemd && echo "'systemctl status armbian-zram-config'" || echo /run/armbian-init.log)" 11 70
 								fi
 							fi
 
