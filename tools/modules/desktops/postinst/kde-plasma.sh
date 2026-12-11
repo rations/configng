@@ -92,6 +92,71 @@ Engine=none
 Theme=None
 EOF
 
+# System Monitor: ksystemstats has GPU sensors only for AMD, Intel and
+# NVIDIA PCI GPUs. Elsewhere (ARM boards, VMs) the Overview page warns that
+# sensors are missing. Divert the page and remove its GPU chart.
+page=/usr/share/plasma-systemmonitor/overview.page
+if [ -f "$page" ] || [ -f "$page.distrib" ]; then
+	dpkg-divert --quiet --local --rename --add "$page"
+	# Plain << keeps the tabs: Python needs them.
+	if python3 - "$page.distrib" "$page.new" << 'PYEOF'
+import re, sys
+src, dst = sys.argv[1], sys.argv[2]
+groups, cur = [], None
+for line in open(src, encoding="utf-8"):
+	if line.startswith("["):
+		cur = [line.strip(), []]
+		groups.append(cur)
+	elif cur is not None:
+		cur[1].append(line)
+	else:
+		groups.append(["", [line]])
+
+def value(body, key):
+	for l in body:
+		if l.startswith(key + "="):
+			return l.split("=", 1)[1].strip()
+	return ""
+
+def face(header):
+	m = re.match(r"\[(Face-\d+)\]", header)
+	return m.group(1) if m else None
+
+gpu = set()
+for h, b in groups:
+	if h.endswith("][Sensors]") and face(h) and "gpu/" in value(b, "totalSensors"):
+		gpu.add(face(h))
+if not gpu:
+	sys.exit(1)
+
+out = []
+for h, b in groups:
+	if face(h) in gpu:
+		continue
+	if h.startswith("[page]") and value(b, "face") in gpu:
+		# Remove the separator above the chart too.
+		prev = out[-1][0] if out else ""
+		same_column = prev.rsplit("][", 1)[0] == h.rsplit("][", 1)[0]
+		if same_column and value(out[-1][1], "isSeparator") == "true":
+			out.pop()
+		continue
+	out.append([h, b])
+
+with open(dst, "w", encoding="utf-8") as f:
+	for h, b in out:
+		if h:
+			f.write(h + "\n")
+		f.writelines(b)
+PYEOF
+	then
+		mv "$page.new" "$page"
+	else
+		# Not filtered: give the page back to the package.
+		rm -f "$page.new" "$page"
+		dpkg-divert --quiet --local --rename --remove "$page"
+	fi
+fi
+
 # Debian kwallet-pam 6.7.4-3 adds pam_kwallet5 to common-auth. Then
 # sudo and polkit ask for a password after a fingerprint match
 # (Debian #1146345). SDDM loads pam_kwallet5 itself, so login still

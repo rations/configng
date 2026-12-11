@@ -30,10 +30,10 @@ primary-color='#456789'
 secondary-color='#FFFFFF'
 
 [org/mate/desktop/applications/terminal]
-exec='mate-terminal'
+exec='/usr/bin/mate-terminal'
 
 [org/mate/desktop/default-applications/terminal]
-exec='mate-terminal'
+exec='/usr/bin/mate-terminal'
 
 [org/mate/desktop/interface]
 clock-show-date=true

@@ -59,6 +59,8 @@ function set_newt_colors() {
 #
 function set_term_colors() {
 	local color_code=$1
+	# Not a terminal: the output is data, for example an --api answer.
+	[[ -t 1 ]] || return 0
 	case $color_code in
 		0) color="\e[40m" ;; # black
 		1) color="\e[41m" ;; # red
@@ -73,7 +75,9 @@ function set_term_colors() {
 			return 1
 			;;
 	esac
-	echo -e "$color"
+	# Only to a terminal: --api output is read by programs.
+	[[ -t 1 ]] && echo -e "$color"
+	return 0
 }
 
 module_options+=(
@@ -435,7 +439,6 @@ module_options+=(
 # Function to display an infobox with a message
 #
 function show_infobox() {
-	export TERM=ansi
 	local input
 	local BACKTITLE="$BACKTITLE"
 	local -a buffer # Declare buffer as an array
@@ -447,14 +450,14 @@ function show_infobox() {
 				buffer=("${buffer[@]:1}")
 			fi
 			# Display the lines in the buffer in the infobox using the dialog_infobox wrapper
-			dialog_infobox "$TITLE" "$(printf "%s\n" "${buffer[@]}")" 16 90
+			TERM=ansi dialog_infobox "$TITLE" "$(printf "%s\n" "${buffer[@]}")" 16 90
 			sleep 0.5
 		done
 	else
 
 		input="$1"
 		# Display the infobox using the dialog_infobox wrapper
-		dialog_infobox "$TITLE" "$input" 6 80
+		TERM=ansi dialog_infobox "$TITLE" "$input" 6 80
 	fi
 	echo -ne '\033[3J' # clear the screen
 }

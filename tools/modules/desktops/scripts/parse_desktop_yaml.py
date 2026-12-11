@@ -40,6 +40,12 @@ Usage
   parse_desktop_yaml.py <yaml_dir> --list <release> <arch> [--filter <available|unavailable|all>] [--status <csv>]
   parse_desktop_yaml.py <yaml_dir> --list-json <release> <arch> [--filter <available|unavailable|all>] [--status <csv>]
   parse_desktop_yaml.py <yaml_dir> --primaries <release> <arch>
+  parse_desktop_yaml.py <yaml_dir> --all <release> <arch> --tier <tier>
+
+--all prints, for every desktop, its name and its output, each followed by a
+NUL byte. NUL cannot occur in the output, so a value never breaks the framing.
+A desktop that does not parse is left out. One run is much faster than one
+run per desktop.
 
 Output (bash eval-friendly):
   DESKTOP_PACKAGES="pkg1 pkg2 ..."
@@ -68,6 +74,7 @@ Output (bash eval-friendly):
 """
 
 import sys
+import copy
 import os
 import re
 import yaml
@@ -137,12 +144,20 @@ def _tiers_up_to(target):
     return list(TIERS_IN_ORDER[:TIERS_IN_ORDER.index(target) + 1])
 
 
+# The C loader is much faster than the pure Python one: use it when present.
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_CACHE = {}
+
+
 def _load_yaml(path):
-    if not os.path.exists(path):
-        return {}
-    with open(path) as f:
-        data = yaml.safe_load(f)
-    return data if isinstance(data, dict) else {}
+    """Load a YAML file once per run. Callers get a copy: they change lists in place."""
+    if path not in _YAML_CACHE:
+        data = {}
+        if os.path.exists(path):
+            with open(path) as f:
+                data = yaml.load(f, Loader=_YAML_LOADER)
+        _YAML_CACHE[path] = data if isinstance(data, dict) else {}
+    return copy.deepcopy(_YAML_CACHE[path])
 
 
 def load_common(yaml_dir):
@@ -688,12 +703,31 @@ def list_desktops(yaml_dir, release, arch, fmt="tsv", avail_filter="available", 
             print(f"{e['name']}\t{e['status']}\t{'yes' if e['available'] else 'no'}\t{arch_str}")
 
 
+def parse_all(yaml_dir, release, arch, tier):
+    """Run parse_desktop for every desktop; skip the ones that fail."""
+    import contextlib
+    import io
+
+    for fname in sorted(os.listdir(yaml_dir)):
+        if not fname.endswith(".yaml") or fname == "common.yaml":
+            continue
+        name = fname[:-len(".yaml")]
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                parse_desktop(yaml_dir, name, release, arch, tier)
+        except (SystemExit, Exception):
+            continue
+        sys.stdout.write(f"{name}\0{buf.getvalue()}\0")
+
+
 def _usage():
     prog = sys.argv[0]
     print(f"Usage: {prog} <yaml_dir> <de_name> <release> <arch> --tier <minimal|mid|full>", file=sys.stderr)
     print(f"       {prog} <yaml_dir> --list <release> <arch> [--filter <available|unavailable|all>] [--status <csv>]", file=sys.stderr)
     print(f"       {prog} <yaml_dir> --list-json <release> <arch> [--filter <available|unavailable|all>] [--status <csv>]", file=sys.stderr)
     print(f"       {prog} <yaml_dir> --primaries <release> <arch>", file=sys.stderr)
+    print(f"       {prog} <yaml_dir> --all <release> <arch> --tier <minimal|mid|full>", file=sys.stderr)
     sys.exit(1)
 
 
@@ -734,6 +768,11 @@ if __name__ == "__main__":
         if len(sys.argv) < 5:
             _usage()
         list_primaries(yaml_dir, sys.argv[3], sys.argv[4])
+    elif sys.argv[2] == "--all":
+        if len(sys.argv) != 7 or sys.argv[5] != "--tier":
+            _usage()
+        _tiers_up_to(sys.argv[6])  # exits on an invalid tier
+        parse_all(yaml_dir, sys.argv[3], sys.argv[4], sys.argv[6])
     else:
         # parse_desktop: yaml_dir de_name release arch --tier <tier>
         # The --tier flag is mandatory in the new schema.

@@ -26,6 +26,8 @@ tiers:
       - gtk2-engines-murrine
       - gtk2-engines-pixbuf
       - gvfs-backends
+      # Secret Service: lightdm PAM unlocks the login keyring.
+      - gnome-keyring
       - libpam-gnome-keyring
       - lm-sensors
       - numix-gtk-theme
@@ -40,11 +42,6 @@ tiers:
       - viewnior
       - xdg-user-dirs
       - xdg-user-dirs-gtk
-    # mate-terminal is the terminal; no need for terminator from common.yaml
-    packages_remove:
-      - terminator
-      - brisk-menu
-      - mate-applet-trash
     packages_uninstall:
       - mate-indicator-applet
       - mate-indicator-applet-common
@@ -155,14 +152,11 @@ releases:
       - ubuntu-session
 
   resolute:
-    # Ubuntu 26.04 LTS — same as questing; pavumeter still absent.
+    # Ubuntu 26.04 LTS.
     architectures: [arm64, amd64, armhf, riscv64]
     packages:
       - polkitd
       - pkexec
       - libfido2-1
-    packages_remove:
-      # pavumeter remains absent from the Ubuntu archive (dropped in plucky).
-      - pavumeter
     packages_uninstall:
       - ubuntu-session

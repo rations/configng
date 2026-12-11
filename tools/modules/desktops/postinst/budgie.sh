@@ -66,10 +66,10 @@ toolkit-accessibility=false
 picture-uri='file:///usr/share/backgrounds/pivuan/background-black.png'
 
 [org/cinnamon/desktop/applications/terminal]
-exec='/usr/bin/terminator'
+exec='/usr/bin/gnome-terminal'
 
 [org/cinnamon/desktop/default-applications/terminal]
-exec='/usr/bin/terminator'
+exec='/usr/bin/gnome-terminal'
 
 [org/gnome/desktop/wm/preferences]
 button-layout='appmenu:minimize,maximize,close'

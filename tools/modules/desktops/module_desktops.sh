@@ -2,7 +2,7 @@ module_options+=(
 	["module_desktops,author"]="@igorpecovnik"
 	["module_desktops,feature"]="module_desktops"
 	["module_desktops,desc"]="Install and manage desktop environments (YAML-driven)"
-	["module_desktops,example"]="install remove disable enable status auto manual login supported installed help upgrade downgrade tier at-tier set-tier"
+	["module_desktops,example"]="install remove disable enable status auto manual login supported installed help upgrade downgrade tier at-tier set-tier translations"
 	["module_desktops,status"]="Active"
 	["module_desktops,arch"]=""
 	["module_desktops,help_install"]="Install desktop (de=name tier=minimal|mid|full [mode=build])"
@@ -20,6 +20,7 @@ module_options+=(
 	["module_desktops,help_tier"]="Print the installed tier of a desktop, or 'not installed' (de=name)"
 	["module_desktops,help_at-tier"]="Silent gate: exit 0 if a desktop is installed AND at the given tier (de=name tier=X)"
 	["module_desktops,help_set-tier"]="Move installed desktop to a target tier; auto-detects upgrade vs downgrade (de=name tier=X)"
+	["module_desktops,help_translations"]="Install the translations of the system language (LANG in /etc/default/locale)"
 )
 
 #
@@ -59,13 +60,14 @@ function _module_desktops_write_apt_pin() {
 
 	# Packages where apt.armbian.com hosts a real .deb that should
 	# always win over Ubuntu's snap-transitional / older Debian
-	# version. Wildcards cover the codec / l10n meta-packages.
-	local force_pkgs="chromium chromium-* firefox firefox-esr firefox-l10n-* thunderbird thunderbird-l10n-* google-chrome-stable code microsoft-edge-stable"
+	# version. Wildcards cover the codec / l10n meta-packages: Debian
+	# names them *-l10n-*, Ubuntu *-locale-*.
+	local force_pkgs="chromium chromium-* firefox firefox-esr firefox-l10n-* firefox-locale-* thunderbird thunderbird-l10n-* thunderbird-locale-* google-chrome-stable code microsoft-edge-stable"
 
 	# Subset to deprioritize from the Ubuntu archive — only those
 	# that have a Ubuntu equivalent. `code` and `microsoft-edge-stable`
 	# are Microsoft-only, no Ubuntu version to push down.
-	local strip_pkgs="chromium chromium-* firefox firefox-esr firefox-l10n-* thunderbird thunderbird-l10n-* google-chrome-stable"
+	local strip_pkgs="chromium chromium-* firefox firefox-esr firefox-l10n-* firefox-locale-* thunderbird thunderbird-l10n-* thunderbird-locale-* google-chrome-stable"
 
 	if ! cat > "$pin_tmp" <<- EOF
 	# Managed by armbian-config (module_desktops). Do not edit by hand.
@@ -1097,15 +1099,10 @@ function module_desktops() {
 			for exclude in $DESKTOP_PACKAGES_EXCLUDE; do
 				apt_extra+=("${exclude}-")
 			done
-			# Packages from the Armbian repository only. Skip them when apt has no
-			# candidate: no Armbian source, or the repository does not have them yet.
 			local -a desktop_packages=()
 			local pkg
 			for pkg in ${DESKTOP_PACKAGES}; do
-				if [[ "$pkg" == update-manager || "$pkg" == software-properties-gtk ]] && ! apt-cache show "$pkg" > /dev/null 2>&1; then
-					echo "Warning: ${pkg} is not in the configured repositories; skipping it" >&2
-					continue
-				fi
+				_module_desktops_skip_unavailable "$pkg" && continue
 				desktop_packages+=("$pkg")
 			done
 			if ! pkg_install --allow-downgrades -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "${apt_extra[@]}" "${desktop_packages[@]}"; then
@@ -1163,6 +1160,10 @@ function module_desktops() {
 					echo "Warning: armbian-plymouth-theme not installed (package not found in armbian repo)" >&2
 			fi
 
+			# Translations of the system language. Not at image build: the
+			# user picks the language at first login, which installs them.
+			[[ "$mode" != "build" ]] && _module_desktops_install_translations
+
 			# Save the install manifest for uninstall to consume.
 			# Don't truncate an existing manifest if this run added nothing
 			# new (e.g. a re-install of an already-installed DE at the
@@ -1171,8 +1172,24 @@ function module_desktops() {
 			# uninstall a no-op.
 			mkdir -p /etc/armbian/desktop
 			if [[ ${#ACTUALLY_INSTALLED[@]} -gt 0 ]]; then
-				printf '%s\n' "${ACTUALLY_INSTALLED[@]}" > "/etc/armbian/desktop/${de}.packages"
+				# Keep the entries of an earlier attempt: a failed install
+				# can stop after its packages are on the system.
+				if ! { cat "/etc/armbian/desktop/${de}.packages" 2>/dev/null; printf '%s\n' "${ACTUALLY_INSTALLED[@]}"; } \
+					| awk 'NF && !seen[$0]++' > "/etc/armbian/desktop/${de}.packages.tmp" \
+					|| ! mv "/etc/armbian/desktop/${de}.packages.tmp" "/etc/armbian/desktop/${de}.packages"; then
+					rm -f "/etc/armbian/desktop/${de}.packages.tmp"
+					echo "Error: cannot write /etc/armbian/desktop/${de}.packages" >&2
+					return 1
+				fi
 				debug_log "module_desktops install: wrote ${#ACTUALLY_INSTALLED[@]} packages to /etc/armbian/desktop/${de}.packages"
+			fi
+			# The package leaves its display manager disabled. --force takes the
+			# display-manager alias from a different display manager. A failure
+			# comes after the manifest write, so the removal knows the packages.
+			if [[ "$mode" != "build" && "$DESKTOP_DM" == cutefish-dm ]] \
+				&& ! systemctl enable --force cutefish-dm.service; then
+				echo "Error: cannot enable cutefish-dm" >&2
+				return 1
 			fi
 			# Always write the tier marker file. This is the source of
 			# truth for `module_desktops status` and for the upgrade /
@@ -1200,6 +1217,11 @@ function module_desktops() {
 					[[ -f "$rules" ]] || continue
 					install -Dm 0644 "$rules" "/etc/polkit-1/rules.d/$(basename "$rules")"
 				done
+			fi
+
+			# The greeter's default session. The branding template has xfce.
+			if [[ "$DESKTOP_DM" == lightdm && -f /etc/lightdm/lightdm.conf.d/11-armbian.conf ]]; then
+				sed -i "s/^user-session=.*/user-session=${DESKTOP_SESSION:-$de}/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
 			fi
 
 			# Flip netplan renderer from systemd-networkd to
@@ -1385,6 +1407,32 @@ function module_desktops() {
 						to_remove+=("$pkg")
 					fi
 				done
+			fi
+
+			# Keep the network stack. Install switched the system network to
+			# NetworkManager (netplan renderer), so purging it, or a package
+			# it needs, leaves the system offline.
+			if [[ ${#to_remove[@]} -gt 0 ]]; then
+				local -A keep=()
+				for pkg in network-manager netplan.io wpasupplicant \
+					$(apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts \
+						--no-breaks --no-replaces --no-enhances network-manager netplan.io wpasupplicant 2>/dev/null |
+						sed -n 's/^\([a-z0-9][a-z0-9.+-]*\)$/\1/p; s/^ *|\{0,1\}\(Pre\)\{0,1\}Depends: \([a-z0-9][a-z0-9.+-]*\)$/\2/p'); do
+					keep[$pkg]=1
+				done
+				local kept=() filtered=()
+				for pkg in "${to_remove[@]}"; do
+					if [[ -n "${keep[${pkg%:*}]:-}" ]]; then
+						kept+=("$pkg")
+					else
+						filtered+=("$pkg")
+					fi
+				done
+				to_remove=("${filtered[@]}")
+				if [[ ${#kept[@]} -gt 0 ]]; then
+					echo "Keeping the network stack: ${kept[*]}"
+					apt-mark manual "${kept[@]}" > /dev/null 2>&1
+				fi
 			fi
 
 			if [[ ${#to_remove[@]} -gt 0 ]]; then
@@ -1629,10 +1677,17 @@ function module_desktops() {
 					_desktop_in_container || systemctl stop display-manager 2>/dev/null || true
 					rm -f /run/greetd.run
 				;;
+				cutefish-dm)
+					# The package does not ship this file.
+					printf '[Autologin]\nUser=%s\nSession=%s\n' "$user" "$DESKTOP_SESSION" \
+						> /etc/cutefish-dm.conf
+					# The marker of the autologin in this boot.
+					_desktop_in_container || systemctl stop display-manager 2>/dev/null || true
+					rm -f /run/cutefish-dm/autologin
+				;;
 				lightdm)
-					# map DE name to actual xsession file in /usr/share/xsessions/
-					local session="$de"
-					[[ "$session" == "i3-wm" ]] && session="i3"
+					# The session file name: the YAML session, else the DE name.
+					local session="${DESKTOP_SESSION:-$de}"
 					mkdir -p /etc/lightdm/lightdm.conf.d
 					cat > /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf <<- EOF
 					[Seat:*]
@@ -1666,6 +1721,7 @@ function module_desktops() {
 					rm -f /etc/systemd/system/cosmic-greeter.service.d/armbian-autologin.conf /etc/greetd/armbian-autologin.toml
 					systemctl daemon-reload 2>/dev/null || true
 				;;
+				cutefish-dm) rm -f /etc/cutefish-dm.conf ;;
 			esac
 			_desktop_in_container || srv_restart display-manager 2>/dev/null || true
 		;;
@@ -1691,6 +1747,7 @@ function module_desktops() {
 				sddm)    [[ -f /etc/sddm.conf.d/autologin.conf ]] && return 0 ;;
 				lightdm) [[ -f /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf ]] && return 0 ;;
 				cosmic-greeter) [[ -f /etc/systemd/system/cosmic-greeter.service.d/armbian-autologin.conf ]] && return 0 ;;
+				cutefish-dm) grep -qs '^User=' /etc/cutefish-dm.conf && return 0 ;;
 			esac
 			return 1
 		;;
@@ -1880,10 +1937,54 @@ function module_desktops() {
 			return $?
 		;;
 
+		"${commands[16]}")
+			# translations — for a language chosen after the desktop install:
+			# armbian-firstlogin on desktop images, or a new system locale.
+			pkg_update || true
+			_module_desktops_install_translations
+		;;
+
 		*)
 			${module_options["module_desktops,feature"]} help
 		;;
 	esac
+}
+
+# Install the translations of the system language. Ubuntu moves most of them
+# out of the program packages into language packs; Mozilla and LibreOffice
+# ship them in separate packages on Debian too. A failure only warns: the
+# desktop works in English.
+_module_desktops_install_translations() {
+	local f lang
+	f=$(readlink -f /etc/default/locale)
+	lang=$(sed -n 's/^LANG=//p' "$f" 2> /dev/null | tr -d '"' | tail -n 1)
+	lang=${lang%%[.@]*}
+	[[ -n "$lang" && "$lang" != C && "$lang" != POSIX && "$lang" != en_* ]] || return 0
+	local ll=${lang%%_*} region=${lang#*_} pkgs=() want=() p v
+	region=${region,,}
+	# Ubuntu: check-language-support lists the language packs, fonts and help.
+	if grep -qs '^ID=ubuntu' /etc/os-release; then
+		command -v check-language-support > /dev/null || pkg_install language-selector-common || true
+		command -v check-language-support > /dev/null &&
+			read -r -a pkgs <<< "$(check-language-support -l "$ll" 2> /dev/null)"
+	fi
+	# Programs with separate translations. Debian names them *-l10n-*, Ubuntu *-locale-*.
+	for p in libreoffice-core:libreoffice-l10n thunderbird:thunderbird-l10n thunderbird:thunderbird-locale \
+		firefox:firefox-l10n firefox:firefox-locale firefox-esr:firefox-esr-l10n :hunspell; do
+		[[ -z ${p%%:*} ]] || pkg_installed "${p%%:*}" || continue
+		pkgs+=("${p#*:}-$ll-$region" "${p#*:}-$ll")
+	done
+	# Keep the names that the repositories have: some have a region. Skip the
+	# Ubuntu snap packages: they install snapd.
+	for p in "${pkgs[@]}"; do
+		v=$(LC_ALL=C apt-cache policy "$p" 2> /dev/null | awk '/Candidate:/ { print $2 }')
+		[[ -n $v && $v != "(none)" && $v != *snap* && " ${want[*]} " != *" $p "* ]] && want+=("$p")
+	done
+	((${#want[@]})) || return 0
+	echo "Installing translations for ${lang}: ${want[*]}"
+	pkg_install -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "${want[@]}" ||
+		echo "Warning: translations for ${lang} not installed" >&2
+	return 0
 }
 
 #
@@ -1898,6 +1999,15 @@ function module_desktops() {
 # user installed manually after the desktop install (and which
 # happens to also be named in the YAML) is never touched.
 #
+_module_desktops_skip_unavailable() {
+	# _module_desktops_skip_unavailable <package>
+	# True for a package from the Armbian repository only that apt has no
+	# candidate for: no Armbian source, or the repository does not have it yet.
+	[[ "$1" == update-manager || "$1" == software-properties-gtk ]] || return 1
+	apt-cache show "$1" > /dev/null 2>&1 && return 1
+	echo "Warning: ${1} is not in the configured repositories; skipping it" >&2
+}
+
 _module_desktops_change_tier() {
 	local direction="$1"
 	local de="$2"
@@ -1972,12 +2082,19 @@ _module_desktops_change_tier() {
 	local to_install=()
 	local to_remove=()
 	if [[ "$direction" == "upgrade" ]]; then
-		# packages in target but not in current
-		while IFS= read -r pkg; do
-			[[ -n "$pkg" ]] && to_install+=("$pkg")
-		done < <(awk 'NR==FNR{a[$0]=1; next} !($0 in a)' \
-			<(printf '%s\n' "${current_arr[@]}") \
-			<(printf '%s\n' "${target_arr[@]}"))
+		# Packages of the target tier that are not installed. Not "target
+		# minus current": both come from today's YAML, so a package added
+		# to the current tier after the install would never come.
+		# Held packages count as installed: db:Status-Status, not the wanted
+		# action. Skip packages that the first install skips too.
+		local installed_set
+		installed_set=" $(dpkg-query -W -f='${db:Status-Status} ${Package}\n' "${target_arr[@]}" 2>/dev/null \
+			| awk '$1 == "installed" {print $2}' | tr '\n' ' ') "
+		for pkg in "${target_arr[@]}"; do
+			[[ "$installed_set" == *" $pkg "* ]] && continue
+			_module_desktops_skip_unavailable "$pkg" && continue
+			to_install+=("$pkg")
+		done
 	else
 		# downgrade: packages in current but not in target,
 		# intersected with the install manifest so user-installed
@@ -2041,6 +2158,8 @@ _module_desktops_change_tier() {
 			if [[ -f "${desktops_dir}/postinst/${de}.sh" ]]; then
 				bash "${desktops_dir}/postinst/${de}.sh" || true
 			fi
+			# Hide the listed entries that the new packages brought.
+			_desktop_hide_apps
 		fi
 	else
 		if [[ ${#to_remove[@]} -eq 0 ]]; then

@@ -12,7 +12,8 @@ description: "Packages installed for every desktop, in tiers"
 #             editor, calculator, image/PDF viewer, media player,
 #             archive tool, torrent client). Around 1 GB.
 #   full    — mid + office suite + creative tools (LibreOffice,
-#             GIMP, Inkscape, Thunderbird, Audacity). Around 2.5 GB.
+#             GIMP, Inkscape, Thunderbird, Audacity) + VS Code.
+#             Around 2.5 GB.
 #
 # Tiers are additive: installing 'full' implies 'mid' implies
 # 'minimal'. The parser walks them in order and accumulates packages.
@@ -63,9 +64,11 @@ tiers:
       # mtp-probe for the libmtp udev rules (phones, players).
       - libmtp-runtime
       - profile-sync-daemon
-      - terminator
-      # Terminator notification plugins need it.
-      - gir1.2-notify-0.7
+      # System summary. armbian-bsp-cli shows the Armbian penguin in it.
+      - fastfetch
+      # APT frontend with parallel downloads. Rust build from armbian/external:
+      # one binary, no Python. No armhf, loong64 and jammy builds.
+      - nala
       - upower
       # Graphical first-run wizard (armbian/external). Runs only while
       # /root/.not_logged_in_yet exists. Not on bookworm, jammy, armhf, loong64.
@@ -124,7 +127,7 @@ tiers:
       - loupe                # GTK4 image viewer; on bookworm fall back via release block
       - vlc                  # media player
       - file-roller          # archive manager
-      - transmission-gtk     # torrent client
+      - xournalpp            # PDF annotation and handwritten notes
       - armbian-imager       # SD-card image flasher (from apt.armbian.com)
       - cups-pk-helper       # polkit bridge — lets GNOME/KDE printer panels
                              # unlock cups config without sudo. Other DEs
@@ -135,10 +138,7 @@ tiers:
       # or runtime armbian-config invocation) gets the same set.
       # Mesa runtime + Vulkan drivers give GL/Vulkan-capable DEs a
       # hardware path instead of llvmpipe; mesa-utils + vulkan-tools
-      # are the canonical probing surface; glmark2-* are the
-      # GL/GLES bench binaries (no plain 'glmark2' / 'glmark2-es2'
-      # package exists — Debian only ships the window-system-
-      # specific variants).
+      # are the canonical probing surface.
       # Verified present on Debian bookworm/trixie/forky/sid and
       # Ubuntu jammy/noble/resolute across amd64/arm64/armhf/riscv64.
       - libgl1-mesa-dri       # Mesa DRI drivers (OpenGL hardware path)
@@ -146,10 +146,6 @@ tiers:
       - mesa-utils            # glxinfo, glxgears, es2_info, etc.
       - mesa-vulkan-drivers   # Vulkan ICD drivers (Panfrost, Lima, Radeon, Intel, …)
       - vulkan-tools          # vulkaninfo, vkcube
-      - glmark2-wayland       # GL benchmark — Wayland backend
-      - glmark2-es2-wayland   # GLES2 benchmark — Wayland backend
-      - glmark2-x11           # GL benchmark — X11 backend
-      - glmark2-es2-x11       # GLES2 benchmark — X11 backend
       # Fingerprint reader stack. Standard on every modern business
       # laptop (ThinkPad / Latitude / EliteBook / ...). Installing
       # the packages doesn't auto-enable fingerprint auth - PAM
@@ -175,6 +171,17 @@ tiers:
       # WWAN modems in laptops and LTE modules on boards.
       - modemmanager
       - usb-modeswitch
+      # Mail.
+      - thunderbird
+      # Tools that coding agents call. gh: not on forky armhf.
+      - git
+      - gh
+      - ripgrep
+      - fd-find
+      - fzf
+      - jq
+      - python3-venv
+      - pipx
 
   full:
     packages:
@@ -185,9 +192,8 @@ tiers:
       - libreoffice-gtk3
       - gimp
       - inkscape
-      - thunderbird
       - audacity
-      - code                  # vscode (from apt.armbian.com)
+      - code                 # VS Code (from apt.armbian.com)
 
 # Browser substitution table for the literal `browser` token in any
 # tier. The parser replaces `browser` with the right package per
@@ -307,8 +313,11 @@ releases:
     # VA-API drivers are in the Mesa driver package on resolute.
     packages_remove:
       - mesa-va-drivers
+  # Debian removed network-manager-vpnc after trixie.
   forky:
-    # network-manager-vpnc is removed from forky (testing).
+    packages_remove:
+      - network-manager-vpnc
+  sid:
     packages_remove:
       - network-manager-vpnc
   # armbian-firstrun-gui needs Rust 1.85. These releases have no build.
@@ -318,6 +327,8 @@ releases:
   jammy:
     packages_remove:
       - armbian-firstrun-gui
+      # No nala build for jammy.
+      - nala
 
 tier_overrides:
   minimal:
@@ -328,12 +339,17 @@ tier_overrides:
     # amd64 laptops: dual-GPU launch (switcheroo-control), Thunderbolt
     # devices (bolt), Intel thermal control (thermald). intel-lpmd: Intel
     # low power mode, only in the releases listed below.
+    #
+    # armbian-netbird: NetBird VPN client (armbian/external). amd64, arm64
+    # and riscv64. No jammy build. No bookworm and resolute riscv64 build.
     architectures:
-      amd64: { packages: [update-manager, software-properties-gtk, switcheroo-control, bolt, thermald] }
-      arm64: { packages: [update-manager, software-properties-gtk] }
+      amd64: { packages: [update-manager, software-properties-gtk, switcheroo-control, bolt, thermald, armbian-netbird] }
+      arm64: { packages: [update-manager, software-properties-gtk, armbian-netbird] }
+      riscv64: { packages: [armbian-netbird] }
       # armbian-firstrun-gui: no armhf and loong64 builds.
-      armhf: { packages_remove: [armbian-firstrun-gui] }
-      loong64: { packages_remove: [armbian-firstrun-gui] }
+      # nala: no armhf and loong64 builds. The release's nala is the Python one.
+      armhf: { packages_remove: [armbian-firstrun-gui, nala] }
+      loong64: { packages_remove: [armbian-firstrun-gui, nala] }
     releases:
       # software-properties-gtk imports UbuntuDrivers on Ubuntu. Without
       # ubuntu-drivers-common, Software & Updates and Additional Drivers
@@ -342,13 +358,16 @@ tier_overrides:
         architectures:
           amd64:    { packages: [intel-lpmd, ubuntu-drivers-common] }
           arm64:    { packages: [ubuntu-drivers-common] }
+          # fastfetch: not in noble, and no riscv64 build in the Armbian beta repository.
+          riscv64:  { packages_remove: [fastfetch] }
       resolute:
-        # armbian-firstrun-gui (apt.armbian.com) has no resolute/riscv64
-        # build yet. Transient: drop the riscv64 entry once published.
+        # No resolute/riscv64 build yet of armbian-firstrun-gui
+        # (apt.armbian.com) and nala (armbian/external). Transient: drop
+        # each package from the list when its own build is published.
         architectures:
           amd64:    { packages: [intel-lpmd, ubuntu-drivers-common] }
           arm64:    { packages: [ubuntu-drivers-common] }
-          riscv64:  { packages_remove: [armbian-firstrun-gui] }
+          riscv64:  { packages_remove: [armbian-firstrun-gui, nala, armbian-netbird] }
       bookworm:
         # fonts-ubuntu is an Ubuntu-only package; Debian doesn't
         # ship it. Strip it on every Debian release. The Ubuntu
@@ -360,6 +379,7 @@ tier_overrides:
           amd64:  { packages_remove: [fonts-ubuntu] }
           arm64:  { packages_remove: [fonts-ubuntu] }
           armhf:  { packages_remove: [fonts-ubuntu] }
+          riscv64: { packages_remove: [armbian-netbird] }
       trixie:
         architectures:
           amd64:    { packages_remove: [fonts-ubuntu] }
@@ -389,49 +409,18 @@ tier_overrides:
           loong64:  { packages_remove: [fonts-ubuntu, gtk2-engines-murrine] }
       jammy:
         # Jammy has no libcamera plugins for PipeWire and GStreamer.
+        # fastfetch: not in jammy, and no riscv64 build in the Armbian beta repository.
         architectures:
-          amd64:    { packages_remove: [pipewire-libcamera, gstreamer1.0-libcamera] }
-          arm64:    { packages_remove: [pipewire-libcamera, gstreamer1.0-libcamera] }
+          amd64:    { packages_remove: [pipewire-libcamera, gstreamer1.0-libcamera, armbian-netbird] }
+          arm64:    { packages_remove: [pipewire-libcamera, gstreamer1.0-libcamera, armbian-netbird] }
           armhf:    { packages_remove: [pipewire-libcamera, gstreamer1.0-libcamera] }
-          riscv64:  { packages_remove: [pipewire-libcamera, gstreamer1.0-libcamera] }
+          riscv64:  { packages_remove: [pipewire-libcamera, gstreamer1.0-libcamera, fastfetch, armbian-netbird] }
   mid:
     # armbian-imager (apt.armbian.com) is only published for amd64
     # and arm64 — strip it on every other arch. Arch-wide so the
     # exclusion applies across all releases.
     # Intel VA-API video decode: amd64 only.
-    architectures:
-      amd64:
-        packages: [intel-media-va-driver, i965-va-driver, libmfx-gen1.2]
-      armhf:
-        packages_remove: [armbian-imager]
-      riscv64:
-        packages_remove: [armbian-imager]
-      loong64:
-        packages_remove: [armbian-imager]
-    releases:
-      bookworm:
-        # loupe is GNOME 46+; bookworm shipped with GNOME 43 era and
-        # has no loupe package on any arch.
-        architectures:
-          amd64:  { packages_remove: [loupe] }
-          arm64:  { packages_remove: [loupe] }
-          armhf:  { packages_remove: [loupe] }
-      jammy:
-        # loupe was introduced with GNOME 44/45; Ubuntu 22.04 (jammy)
-        # shipped GNOME 42 and has no loupe package on any arch.
-        # Jammy has one glmark2 package per API, with no X11 split.
-        # mesa-vulkan-drivers is not built for jammy/riscv64 (transient
-        # archive hole, Ubuntu 22.04 riscv64 port; noble+ ship it).
-        architectures:
-          amd64:    { packages: &jammy_glmark2 [glmark2, glmark2-es2], packages_remove: &jammy_mid_rm [loupe, glmark2-x11, glmark2-es2-x11] }
-          arm64:    { packages: *jammy_glmark2, packages_remove: *jammy_mid_rm }
-          armhf:    { packages: *jammy_glmark2, packages_remove: *jammy_mid_rm }
-          riscv64:  { packages: *jammy_glmark2, packages_remove: [loupe, glmark2-x11, glmark2-es2-x11, mesa-vulkan-drivers] }
-      resolute:
-        # loupe/armhf still missing — no GNOME armhf build.
-        architectures:
-          armhf:  { packages_remove: [loupe] }
-  full:
+    #
     # `code` (Microsoft VSCode) is published on apt.armbian.com for
     # amd64/arm64/armhf only (no riscv64 upstream build).
     #   - riscv64: no binary at all → strip arch-wide.
@@ -449,57 +438,78 @@ tier_overrides:
     #              (bookworm, jammy) still work, but we don't
     #              currently test armhf on those, so arch-wide is
     #              simpler than a per-release allow-list.
+    # No VS Code build for loong64.
+    #
+    # discord: mirrored on apt.armbian.com for amd64 only. No sid build.
+    # opencode: coding agent, any model provider. Built for amd64 and
+    # arm64, on every release except jammy.
     architectures:
-      riscv64:
-        packages_remove: [code]
+      amd64:
+        packages: [intel-media-va-driver, i965-va-driver, libmfx-gen1.2, discord, opencode]
+      arm64:
+        packages: [opencode]
       armhf:
-        packages_remove: [code]
+        packages_remove: [armbian-imager]
+      riscv64:
+        packages_remove: [armbian-imager]
+      loong64:
+        packages_remove: [armbian-imager]
     releases:
+      # thunderbird: no build on armhf (all releases) and on noble and
+      # resolute riscv64. Ubuntu's amd64/arm64 thunderbird .deb is a
+      # snap-shim wrapper; apt.armbian.com hosts a real .deb that wins.
       bookworm:
-        # thunderbird is missing on bookworm/armhf.
+        # loupe is GNOME 46+; bookworm shipped with GNOME 43 era and
+        # has no loupe package on any arch.
         architectures:
-          armhf:  { packages_remove: [thunderbird] }
+          amd64:  { packages_remove: [loupe] }
+          arm64:  { packages_remove: [loupe] }
+          armhf:  { packages_remove: [loupe, thunderbird] }
       trixie:
-        # thunderbird is missing on trixie/armhf.
         architectures:
           armhf:  { packages_remove: [thunderbird] }
       noble:
-        # Ubuntu's thunderbird .deb on amd64/arm64 is a snap-shim
-        # wrapper, but apt.armbian.com hosts a real thunderbird .deb
-        # for those arches that wins by version. armhf and riscv64
-        # have no upstream Ubuntu deb at all and we don't (yet) ship
-        # them via apt.armbian.com — strip on those arches only.
         architectures:
           armhf:    { packages_remove: [thunderbird] }
           riscv64:  { packages_remove: [thunderbird] }
       jammy:
-        # libreoffice + libreoffice-gtk3 were never built for
-        # jammy/riscv64 — Ubuntu 22.04's riscv64 port in
-        # ports.ubuntu.com/ubuntu-ports/dists/jammy/ has no
-        # libreoffice package in any component (main / universe /
-        # restricted / multiverse). Other jammy arches (amd64, arm64,
-        # armhf) ship it fine. noble/resolute riscv64 also ship it —
-        # this is a jammy-only hole. Strip on jammy/riscv64 so the
-        # full-tier install doesn't fail with 'E: Unable to locate
-        # package libreoffice'.
+        # loupe was introduced with GNOME 44/45; Ubuntu 22.04 (jammy)
+        # shipped GNOME 42 and has no loupe package on any arch.
+        # mesa-vulkan-drivers is not built for jammy/riscv64 (transient
+        # archive hole, Ubuntu 22.04 riscv64 port; noble+ ship it).
+        # No opencode: armbian/external does not build for jammy.
         architectures:
-          armhf:    { packages_remove: [thunderbird] }
-          riscv64:  { packages_remove: [thunderbird, libreoffice, libreoffice-gtk3] }
+          amd64:    { packages_remove: &jammy_mid_rm [loupe, opencode] }
+          arm64:    { packages_remove: *jammy_mid_rm }
+          armhf:    { packages_remove: [loupe, thunderbird] }
+          riscv64:  { packages_remove: [loupe, mesa-vulkan-drivers, thunderbird] }
       resolute:
+        # loupe/armhf still missing — no GNOME armhf build.
         architectures:
-          armhf:    { packages_remove: [thunderbird] }
+          armhf:    { packages_remove: [loupe, thunderbird] }
           riscv64:  { packages_remove: [thunderbird] }
       forky:
-        # thunderbird is missing on forky/armhf — carry the trixie gap
-        # forward; other arches are fine.
+        # gh: not in Debian forky, and apt.armbian.com has no armhf build.
         architectures:
-          armhf:    { packages_remove: [thunderbird] }
+          armhf:    { packages_remove: [thunderbird, gh] }
       sid:
-        # thunderbird is missing on sid/armhf — same gap as trixie/forky.
-        # `code` is not tracked for sid in apt.armbian.com (Debian unstable;
-        # vendor debs may break) — strip on amd64/arm64 here. armhf and
-        # riscv64 already get `code` stripped arch-wide above.
+        # No discord sid build.
         architectures:
-          amd64:    { packages_remove: [code] }
-          arm64:    { packages_remove: [code] }
-          armhf:    { packages_remove: [thunderbird] }
+          amd64:  { packages_remove: [discord] }
+          armhf:  { packages_remove: [thunderbird] }
+  full:
+    # Coding agents and AI apps install from the app store, not from a tier.
+    architectures:
+      armhf:
+        packages_remove: [code]
+      riscv64:
+        packages_remove: [code]
+      loong64:
+        packages_remove: [code]
+    releases:
+      jammy:
+        # libreoffice + libreoffice-gtk3 were never built for
+        # jammy/riscv64 — Ubuntu 22.04's riscv64 port has no libreoffice
+        # package in any component. noble/resolute riscv64 ship it.
+        architectures:
+          riscv64:  { packages_remove: [libreoffice, libreoffice-gtk3] }

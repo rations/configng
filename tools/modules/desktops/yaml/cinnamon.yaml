@@ -8,6 +8,9 @@ tiers:
     packages:
       - cinnamon
       - cinnamon-desktop-environment
+      # cinnamon.sh makes it the terminal. cinnamon-core also accepts
+      # any x-terminal-emulator, which an older install may have.
+      - gnome-terminal
       - slick-greeter
       - blueman
       - bluez
@@ -51,7 +54,8 @@ tiers:
     packages:
       # Extract and compress in Nemo, more archive formats, codecs.
       - nemo-fileroller
-      - p7zip-full
+      # 7-Zip. p7zip-full is gone from forky, sid and resolute.
+      - 7zip
       - zstd
       - gstreamer1.0-libav
       - gstreamer1.0-plugins-bad
@@ -140,7 +144,7 @@ releases:
       - ubuntu-session
 
   resolute:
-    # Ubuntu 26.04 LTS — same as questing; pavumeter still absent.
+    # Ubuntu 26.04 LTS.
     architectures: [arm64, amd64, riscv64]
     packages:
       - polkitd
@@ -152,7 +156,17 @@ releases:
     packages_remove:
       - pulseaudio
       - pulseaudio-module-bluetooth
-      # pavumeter remains absent from the Ubuntu archive (dropped in plucky).
-      - pavumeter
     packages_uninstall:
       - ubuntu-session
+
+tier_overrides:
+  mid:
+    releases:
+      # 7zip in jammy and bookworm has only the 7zz command.
+      # p7zip-full gives 7z.
+      jammy: &p7zip
+        architectures:
+          amd64:   { packages: [p7zip-full], packages_remove: [7zip] }
+          arm64:   { packages: [p7zip-full], packages_remove: [7zip] }
+          riscv64: { packages: [p7zip-full], packages_remove: [7zip] }
+      bookworm: *p7zip

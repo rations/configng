@@ -5,7 +5,7 @@ module_options+=(
 	["module_partitioner,author"]="@igorpecovnik"
 	["module_partitioner,maintainer"]="@igorpecovnik"
 	["module_partitioner,feature"]="module_partitioner"
-	["module_partitioner,example"]="run install detect plan help bootloader"
+	["module_partitioner,example"]="run install detect plan help bootloader clone"
 	["module_partitioner,desc"]="Armbian installer (transfer rootfs to eMMC/NVMe/SATA/USB/UFS)"
 	["module_partitioner,status"]="review"
 	["module_partitioner,doc_link"]="https://docs.armbian.com"
@@ -36,13 +36,75 @@ module_options+=(
 # Where the rsync exclude list lives (shipped by the bsp package).
 : "${INSTALL_EXCLUDE:=/usr/lib/armbian-install/exclude.txt}"
 
+# The device that holds the running rootfs: "/dev/mmcblk0p2", "/dev/mapper/armbian-root".
+# Is "$1" a block device.
+partitioner_is_block() {
+	[[ -b "$1" ]]
+}
+
+# The member devices of a mounted btrfs, one per line. Fails when sysfs lists none.
+partitioner_btrfs_members() {
+	local m found=1
+	for m in "/sys/fs/btrfs/$1/devices/"*; do
+		[[ -e "$m" ]] || continue
+		echo "/dev/${m##*/}"
+		found=0
+	done
+	return "$found"
+}
+
+# The mounted root first: an attached older clone has the same UUID.
+partitioner_root_part() {
+	local root_uuid root_part
+	root_part=$(findmnt -no SOURCE --nofsroot / 2>/dev/null)
+	if ! partitioner_is_block "$root_part"; then
+		root_uuid=$(sed -e 's/^.*root=//' -e 's/ .*$//' </proc/cmdline)
+		root_part=$(blkid | tr -d '":' | grep -w "${root_uuid#UUID=}" | awk '{print $1}' | head -1)
+	fi
+	echo "$root_part"
+}
+
+# All disks under the rootfs, one per line. More than one: LVM or RAID over several disks.
+# Fails when the lookup fails or finds no disk.
+# A btrfs root counts all its member devices. An unknown filesystem or member list fails.
+partitioner_root_disks() {
+	local root_part tree disks fstype uuid members
+	local -a parts
+	root_part="$(partitioner_root_part)"
+	[[ -n "$root_part" ]] || return 1
+	parts=("$root_part")
+	read -r fstype uuid <<<"$(findmnt -no FSTYPE,UUID / 2>/dev/null)"
+	[[ -n "$fstype" ]] || return 1
+	if [[ "$fstype" == btrfs ]]; then
+		[[ -n "$uuid" ]] || return 1
+		members="$(partitioner_btrfs_members "$uuid")" || return 1
+		mapfile -t parts <<<"$members"
+	fi
+	tree="$(lsblk -nrso NAME,TYPE "${parts[@]}" 2>/dev/null)" || return 1
+	disks="$(awk '$2 == "disk" && !seen[$1]++ { print $1 }' <<<"$tree")"
+	[[ -n "$disks" ]] || return 1
+	echo "$disks"
+}
+
+# The one disk of the running system, for clone. 1: no disk found. 2: several disks,
+# printed on one line.
+partitioner_clone_disk() {
+	local disks
+	disks="$(partitioner_root_disks)" || return 1
+	if (( $(grep -c . <<<"$disks") != 1 )); then
+		echo "${disks//$'\n'/ }"
+		return 2
+	fi
+	echo "$disks"
+}
+
 # Which whole disk hosts the currently running rootfs (excluded as a target).
 partitioner_root_disk() {
-	local root_uuid root_part disk medium
-	root_uuid=$(sed -e 's/^.*root=//' -e 's/ .*$//' </proc/cmdline)
-	root_part=$(blkid | tr -d '":' | grep -w "${root_uuid#UUID=}" | awk '{print $1}' | head -1)
-	[[ -z "$root_part" ]] && root_part=$(findmnt -no SOURCE --nofsroot / 2>/dev/null)
-	disk=$(lsblk -ndo pkname "$root_part" 2>/dev/null | head -1)
+	local root_part disk medium
+	root_part="$(partitioner_root_part)"
+	# The top device of type disk: also through LUKS or LVM, where the parent of the
+	# root device is a partition or another mapping.
+	disk=$(lsblk -nrso NAME,TYPE "$root_part" 2>/dev/null | awk '$2 == "disk" { print $1; exit }')
 	# Live ISO: / is an overlay over a squashfs, with no backing disk, so the above
 	# is empty. Exclude the boot MEDIUM instead - the USB/disk the ISO is running
 	# from - so we never offer to wipe the device we booted from.
@@ -213,6 +275,33 @@ partitioner_modes_for() {
 	# No writable boot mode for this firmware/disk: emit nothing so the caller
 	# can show a clear error rather than offer a mode guaranteed to fail.
 	echo "${m[@]}"
+}
+
+# Can a raw copy (clone) of the boot media start from this target without other media?
+# It copies the bootloader area too, so it starts where a self-contained mode works:
+#   yes  uefi, bios, emmc (the BootROM reads SD/eMMC), spi (u-boot in SPI scans the
+#        target), native (Raspberry Pi firmware)
+#   spi  mtd: only after u-boot is written to the SPI flash (clone --spi)
+#   no   only modes that keep the bootloader on the current media (sd, standalone,
+#        split-emmc), or no mode at all
+partitioner_clone_boot() {
+	local role="$1" disk="$2" m
+	local -a modes=()
+	read -r -a modes <<<"$(partitioner_modes_for "$role" "$disk")"
+	for m in "${modes[@]}"; do
+		case "$m" in uefi|bios|emmc|spi|native) echo yes; return 0 ;; esac
+	done
+	for m in "${modes[@]}"; do
+		[[ "$m" == mtd ]] && { echo spi; return 0; }
+	done
+	echo no
+}
+
+# The role of a target disk ("mmc", "nvme", ...) from install_detect_targets. Empty: not a target.
+partitioner_target_role() {
+	local records
+	records="$(install_detect_targets "$(partitioner_root_disk)")" || return 0
+	awk -F'\t' -v d="${1#/dev/}" '$1 == d { print $2 }' <<<"$records"
 }
 
 partitioner_ufs_blank_msg() {
@@ -671,10 +760,12 @@ partitioner_menu() {
 # ---- non-interactive CLI ----------------------------------------------------
 
 partitioner_cli_install() {
-	# partitioner_cli_install --target /dev/X --boot MODE --fs FS [--size GiB] [--replace /dev/Xn[,/dev/Xm]] [crypt flags] [--yes]
+	# partitioner_cli_install --target /dev/X --boot MODE --fs FS [--size GiB] [--replace /dev/Xn[,/dev/Xm]] [crypt flags] [--progress] [--yes]
 	# The crypt flags set the build framework's CRYPTROOT_* switches; those
 	# can also come from the environment.
-	local target="" boot="" fs="ext4" assume_yes=0 size_gib=0 pwfile="" replace=""
+	# --progress: stdout carries only the percentages, one per line, as clone
+	# --progress. The other messages go to stderr.
+	local target="" boot="" fs="ext4" assume_yes=0 size_gib=0 pwfile="" replace="" info=1
 	INSTALL_LOG="/var/log/armbian-install.log"
 	while [[ $# -gt 0 ]]; do
 		case "$1" in
@@ -696,6 +787,7 @@ partitioner_cli_install() {
 					--luks-params)     CRYPTROOT_PARAMETERS="$2" ;;
 				esac
 				shift 2 ;;
+			--progress) info=2; shift ;;
 			--yes|-y) assume_yes=1; shift ;;
 			*) echo "armbian-install: unknown argument '$1'" >&2; return "$INSTALL_EX_USAGE" ;;
 		esac
@@ -758,11 +850,11 @@ partitioner_cli_install() {
 		[[ "$emmc" != "$target" ]] || { echo "armbian-install: --boot split-emmc target must differ from the eMMC ($emmc)" >&2; return "$INSTALL_EX_USAGE"; }
 		! install_disk_in_use "$emmc" || { echo "armbian-install: --boot split-emmc would erase the eMMC ($emmc), which is in use (mounted, swap, or lsblk failed)" >&2; return "$INSTALL_EX_USAGE"; }
 	fi
-	if ! partitioner_ensure_fs_tool "$fs" 0; then
+	if ! partitioner_ensure_fs_tool "$fs" 0 >&"$info"; then
 		echo "armbian-install: the packages for a $fs root are unavailable: $(partitioner_fs_packages "$fs" | xargs)" >&2
 		return "$INSTALL_EX_TOOL"
 	fi
-	if [[ "${CRYPTROOT_ENABLE:-no}" == yes ]] && ! partitioner_ensure_crypt_tools 0; then
+	if [[ "${CRYPTROOT_ENABLE:-no}" == yes ]] && ! partitioner_ensure_crypt_tools 0 >&"$info"; then
 		echo "armbian-install: the packages for an encrypted root are unavailable: $(install_crypt_packages | xargs)" >&2
 		return "$INSTALL_EX_TOOL"
 	fi
@@ -783,7 +875,7 @@ partitioner_cli_install() {
 				resolved+="${resolved:+,}$rp"
 			done
 			replace="$resolved"
-			echo "Installing Armbian alongside Windows on $target in place of $replace ($fs)..."
+			echo "Installing Armbian alongside Windows on $target in place of $replace ($fs)..." >&"$info"
 			install_run_dualboot "$target" "$fs" "$INSTALL_EXCLUDE" 0 "$replace"
 		else
 			[[ "$size_gib" =~ ^[0-9]+$ && "$size_gib" -gt 0 ]] || { echo "armbian-install: --size <GiB> or --replace <partition> is required for uefi-dualboot" >&2; return "$INSTALL_EX_USAGE"; }
@@ -796,17 +888,17 @@ partitioner_cli_install() {
 					return "$INSTALL_EX_USAGE"
 				fi
 			fi
-			echo "Installing Armbian alongside Windows on $target (${size_gib}GiB, $fs)..."
+			echo "Installing Armbian alongside Windows on $target (${size_gib}GiB, $fs)..." >&"$info"
 			install_run_dualboot "$target" "$fs" "$INSTALL_EXCLUDE" "$want"
 		fi
 	elif [[ "$boot" == split-emmc ]]; then
-		echo "Installing Armbian: boot on $emmc (eMMC), root on $target ($fs), data at /emmc_storage..."
+		echo "Installing Armbian: boot on $emmc (eMMC), root on $target ($fs), data at /emmc_storage..." >&"$info"
 		install_run_split "$emmc" "$target" "$fs" "$INSTALL_EXCLUDE"
 	else
 		if [[ "$boot" == mtd ]]; then
 			export INSTALL_MTD_LIST="$(partitioner_mtd_list)"
 			[[ -n "$INSTALL_MTD_LIST" ]] || { echo "armbian-install: --boot mtd but no MTD/SPI device found (need mtdblock or /proc/mtd spl/boot)" >&2; return "$INSTALL_EX_NODEV"; }
-			echo "Installing Armbian: boot on MTD/SPI [$INSTALL_MTD_LIST], root on $target ($fs)..."
+			echo "Installing Armbian: boot on MTD/SPI [$INSTALL_MTD_LIST], root on $target ($fs)..." >&"$info"
 		elif [[ "$boot" == ufs ]]; then
 			install_ufs_luns | grep -qx "${target#/dev/} general" \
 				|| { echo "armbian-install: --boot ufs needs the UFS general LU as target, $target is not" >&2
@@ -814,14 +906,14 @@ partitioner_cli_install() {
 					return "$INSTALL_EX_USAGE"; }
 			export INSTALL_UFS_BOOT_LUN="$(install_ufs_boot_lun "${target#/dev/}")"
 			[[ -n "$INSTALL_UFS_BOOT_LUN" ]] || { echo "armbian-install: --boot ufs but no UFS boot LU found" >&2; return "$INSTALL_EX_NODEV"; }
-			echo "Installing Armbian: idblock on UFS boot LU $INSTALL_UFS_BOOT_LUN, root on $target ($fs)..."
+			echo "Installing Armbian: idblock on UFS boot LU $INSTALL_UFS_BOOT_LUN, root on $target ($fs)..." >&"$info"
 		else
-			echo "Installing Armbian to $target ($boot, $fs)..."
+			echo "Installing Armbian to $target ($boot, $fs)..." >&"$info"
 		fi
 		install_run_scenario "$boot" "$target" "$fs" "$INSTALL_EXCLUDE"
 	fi
 	local rc=$?
-	[[ "$rc" == 0 ]] && echo "Done." || echo "Failed (code $rc). See ${INSTALL_LOG:-install log}." >&2
+	[[ "$rc" == 0 ]] && echo "Done." >&"$info" || echo "Failed (code $rc). See ${INSTALL_LOG:-install log}." >&2
 	return "$rc"
 }
 
@@ -879,6 +971,122 @@ partitioner_cli_flash() {
 	return "$rc"
 }
 
+# The disk that holds a boot mount, when it is not <root_disk>: a split install
+# (boot on SD, root on another disk). Clone copies one disk only.
+# Mounted or only in fstab: a split install mounts its boot media with nofail.
+# Returns 0 and prints the disk (split), 1 (one disk), 2 (lookup failed).
+partitioner_boot_elsewhere() {
+	local mp src disk
+	for mp in /boot /boot/efi /boot/firmware /media/boot-media; do
+		src="$(findmnt -no SOURCE --nofsroot --mountpoint "$mp" 2>/dev/null)" \
+			|| src="$(findmnt --fstab -no SOURCE --mountpoint "$mp" 2>/dev/null)" || continue
+		# A bind (a path): /media/boot-media is checked on its own.
+		case "$src" in
+			UUID=* | PARTUUID=* | LABEL=* | PARTLABEL=*)
+				src="$(findfs "$src" 2>/dev/null)" || return 2 ;;
+			/dev/*) ;;
+			*) continue ;;
+		esac
+		disk="$(lsblk -nrso NAME,TYPE "$src" 2>/dev/null)" || return 2
+		disk="$(awk '$2 == "disk" { print $1; exit }' <<<"$disk")"
+		[[ -n "$disk" ]] || return 2
+		[[ "$disk" != "$1" ]] && { echo "$disk"; return 0; }
+	done
+	return 1
+}
+
+# Non-interactive raw copy of the running system's disk:
+#   armbian-install clone --target /dev/X [--verify] [--progress] --yes
+# Copies the boot media (bootloader area, partition table, partitions) up to the
+# end of the last partition. The whole target is lost. Both disks then have the
+# same IDs: remove the source before the next boot.
+partitioner_cli_clone() {
+	local target="" verify=0 progress=0 assume_yes=0 spi=0
+	INSTALL_LOG="/var/log/armbian-install.log"
+	{ : >>"$INSTALL_LOG"; } 2>/dev/null || INSTALL_LOG=/dev/null
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+			--target) [[ $# -ge 2 ]] || { echo "armbian-install clone: --target requires a value" >&2; return "$INSTALL_EX_USAGE"; }
+				target="$2"; shift 2 ;;
+			--verify) verify=1; shift ;;
+			--progress) progress=1; shift ;;
+			--spi) spi=1; shift ;;
+			--yes|-y) assume_yes=1; shift ;;
+			*) echo "armbian-install clone: unknown option '$1'" >&2; return "$INSTALL_EX_USAGE" ;;
+		esac
+	done
+	[[ -b "$target" ]] || { echo "armbian-install clone: --target must be a block device" >&2; return "$INSTALL_EX_NODEV"; }
+	# The checks use kernel names: resolve /dev/disk/by-id and by-path links.
+	target="$(readlink -f "$target")"
+	# A live ISO runs from an overlay: its medium is not an installed system.
+	[[ "$(findmnt -no FSTYPE / 2>/dev/null)" != overlay ]] \
+		|| { echo "armbian-install clone: the running system is a live medium, use a normal install" >&2; return "$INSTALL_EX_USAGE"; }
+	local root_disk drc=0
+	root_disk="$(partitioner_clone_disk)" || drc=$?
+	[[ "$drc" != 2 ]] \
+		|| { echo "armbian-install clone: the system is on several disks ($root_disk). Clone copies one disk: use a normal install" >&2; return "$INSTALL_EX_USAGE"; }
+	[[ "$drc" == 0 && -n "$root_disk" && -b "/dev/$root_disk" ]] \
+		|| { echo "armbian-install clone: cannot find the disk of the running system" >&2; return "$INSTALL_EX_NODEV"; }
+	# UFS: the bootloader is on a boot LU. Clone copies the general LU only.
+	if install_ufs_host_of "$root_disk" >/dev/null; then
+		echo "armbian-install clone: the system is on UFS, its bootloader on a UFS boot LU. Clone copies one disk: use a normal install" >&2
+		return "$INSTALL_EX_USAGE"
+	fi
+	local boot_disk brc=0
+	boot_disk="$(partitioner_boot_elsewhere "$root_disk")" || brc=$?
+	case "$brc" in
+		0) echo "armbian-install clone: /boot is on /dev/$boot_disk, the system on /dev/$root_disk. Clone copies one disk: use a normal install" >&2
+			return "$INSTALL_EX_USAGE" ;;
+		2) echo "armbian-install clone: cannot find the disk of a boot mount (/boot, /boot/efi, /boot/firmware)" >&2
+			return "$INSTALL_EX_NODEV" ;;
+	esac
+	# The board must start from the copy without the source media.
+	local boots role
+	role="$(partitioner_target_role "$target")"
+	boots="$(partitioner_clone_boot "$role" "${target#/dev/}")"
+	case "$boots" in
+		no)
+			echo "armbian-install clone: this board cannot start from $target on its own. Use a normal install: armbian-install" >&2
+			return "$INSTALL_EX_USAGE" ;;
+		spi)
+			[[ "$spi" == 1 ]] || { echo "armbian-install clone: this board starts from $target only with ${BOOTLOADER_NAME:-u-boot} in the SPI flash. Add --spi to write it after the copy" >&2; return "$INSTALL_EX_USAGE"; } ;;
+	esac
+	if [[ "$assume_yes" != 1 ]]; then
+		echo "armbian-install clone: refusing to overwrite all of $target without --yes" >&2
+		return "$INSTALL_EX_USAGE"
+	fi
+	local rc=0
+	if [[ "$progress" == 1 ]]; then
+		install_run_clone "/dev/$root_disk" "$target" "$verify" 1 || rc=$?
+	else
+		echo "Copying /dev/$root_disk to $target..."
+		install_run_clone "/dev/$root_disk" "$target" "$verify" 3 3>/dev/null || rc=$?
+	fi
+	# After the copy: the bootloader to SPI, the image for the target's transport (a SATA
+	# image for SATA). stdout carries only the percentages.
+	# A SPI flash that holds this u-boot already is not written: the write erases the
+	# saved u-boot settings on some boards.
+	if [[ "$rc" == 0 && "$boots" == spi ]]; then
+		local image=""
+		# A declared image that is missing fails: the generic files are not the right image.
+		if ! image="$(INSTALL_TARGET_TRAN="$role" install_mtd_image / "${DIR:-/usr/lib/u-boot}" 2>/dev/null)"; then
+			rc="$INSTALL_EX_BOOTLOADER"
+		elif install_mtd_holds "${DIR:-/usr/lib/u-boot}" "$image"; then
+			echo "The SPI flash holds this ${BOOTLOADER_NAME:-u-boot} already: not written." >&2
+		else
+			INSTALL_TARGET_TRAN="$role" partitioner_cli_flash --target mtd --yes >&2 || rc=$?
+		fi
+	fi
+	if [[ "$rc" == 0 ]]; then
+		echo "Done. Power off, remove /dev/$root_disk, then start from $target." >&2
+		# U-Boot does not scan every USB port (often not the OTG port).
+		[[ "$boots" == spi && "$role" == usb ]] && echo "If it does not start, use another USB port." >&2
+	else
+		echo "Failed (code $rc). See ${INSTALL_LOG}." >&2
+	fi
+	return "$rc"
+}
+
 # ---- --api helpers (machine-readable, for scripts and tests) ----------------
 
 partitioner_api() {
@@ -906,9 +1114,117 @@ partitioner_api() {
 			fi
 			[[ "$boot" == uefi ]] && uefi=1
 			install_plan_layout "$boot" "$fs" "$uefi" "$cap" "$sec" 0 "" "$crypt" ;;
+		clone-boot)
+			# Can a clone start from --target on its own: yes, spi (with clone --spi) or no.
+			[[ "${1:-}" == --target && -n "${2:-}" ]] || { echo "usage: armbian-install --api clone-boot --target /dev/X" >&2; return "$INSTALL_EX_USAGE"; }
+			local cb_target; cb_target="$(readlink -f "$2")"
+			[[ -b "$cb_target" ]] || { echo "armbian-install: $2 is not a block device" >&2; return "$INSTALL_EX_NODEV"; }
+			partitioner_clone_boot "$(partitioner_target_role "$cb_target")" "${cb_target#/dev/}" ;;
+		clone-size)
+			# The smallest target for clone, in bytes: the copy, and for GPT the backup table.
+			# The system on several disks: clone copies one.
+			local disk drc=0
+			disk="$(partitioner_clone_disk)" || drc=$?
+			[[ "$drc" != 2 ]] || return "$INSTALL_EX_USAGE"
+			[[ "$drc" == 0 && -b "/dev/$disk" ]] || return "$INSTALL_EX_NODEV"
+			# UFS, a split install, or a boot mount on an unknown disk: clone cannot copy it.
+			! install_ufs_host_of "$disk" >/dev/null || return "$INSTALL_EX_USAGE"
+			local brc=0
+			partitioner_boot_elsewhere "$disk" >/dev/null || brc=$?
+			[[ "$brc" == 1 ]] || return "$INSTALL_EX_USAGE"
+			local span label sec tail=0
+			read -r span label sec <<<"$(install_clone_span "$(sfdisk --json "/dev/$disk" 2>/dev/null)" "$(blockdev --getss "/dev/$disk")")"
+			[[ -n "$span" ]] || return "$INSTALL_EX_NODEV"
+			if [[ "$label" == gpt ]]; then tail="$(install_clone_gpt_tail "/dev/$disk" "$sec")" || return; fi
+			echo "$((span + tail))" ;;
+		options)
+			[[ "${1:-}" == --target && -n "${2:-}" ]] || { echo "usage: armbian-install --api options --target /dev/X" >&2; return "$INSTALL_EX_USAGE"; }
+			partitioner_api_options "$2" ;;
 		*)
-			echo "usage: armbian-install --api {detect|plan}" >&2; return "$INSTALL_EX_USAGE" ;;
+			echo "usage: armbian-install --api {detect|plan|options|clone-size|clone-boot}" >&2; return "$INSTALL_EX_USAGE" ;;
 	esac
+}
+
+# The choices the TUI offers for one target, as JSON, for graphical frontends.
+# It reads the disk only. A refused target gets "error" and no modes.
+partitioner_api_options() {
+	local target; target="$(readlink -f "$1")"
+	[[ -b "$target" ]] || { echo "armbian-install: $1 is not a block device" >&2; return "$INSTALL_EX_NODEV"; }
+	local disk="${target#/dev/}" records role error=""
+	records="$(install_detect_targets "$(partitioner_root_disk)")" || records=""
+	role="$(awk -F'\t' -v d="$disk" '$1 == d { print $2 }' <<<"$records")"
+	if [[ -z "$role" ]]; then
+		error="$target is not an install target"
+	elif install_disk_in_use "$target"; then
+		error="$target is in use: it is mounted, holds swap, or lsblk failed on it"
+	fi
+
+	local -a modes=() fs=(ext4)
+	[[ -n "$error" ]] || read -r -a modes <<<"$(partitioner_modes_for "$role" "$disk")"
+	install_fs_kernel_supported btrfs && fs+=(btrfs)
+	install_fs_kernel_supported f2fs && fs+=(f2fs)
+
+	local m crypt modes_json="[]"
+	for m in "${modes[@]}"; do
+		crypt=false; install_crypt_mode_ok "$m" && crypt=true
+		modes_json="$(jq -c --arg id "$m" --arg desc "$(partitioner_mode_desc "$m")" --argjson crypt "$crypt" \
+			'. + [{id: $id, desc: $desc, crypt: $crypt}]' <<<"$modes_json")"
+	done
+
+	local bitlocker=false dualboot=null
+	[[ -d /sys/firmware/efi ]] && install_disk_has_bitlocker "$target" && bitlocker=true
+	[[ " ${modes[*]} " == *" uefi-dualboot "* ]] && dualboot="$(partitioner_api_dualboot "$target")"
+
+	jq -n --arg target "$target" --arg role "$role" --arg error "$error" \
+		--argjson size "$(blockdev --getsize64 "$target" 2>/dev/null || echo 0)" \
+		--argjson modes "$modes_json" --argjson bitlocker "$bitlocker" --argjson dualboot "$dualboot" \
+		'{target: $target, role: $role, size: $size, error: $error, modes: $modes,
+			fs: $ARGS.positional, bitlocker: $bitlocker, dualboot: $dualboot}' --args "${fs[@]}"
+}
+
+# The dual-boot facts of a disk with Windows, as JSON. min_new_mib is the
+# smallest --size that holds the running system: its used space plus 25 %
+# and 1 GiB. An encrypted root needs 2 GiB more for /boot. max_new_mib is the
+# largest --size: the largest free region, or the free space after Windows
+# plus what Windows can give (8 GiB over the NTFS minimum, as the engine).
+# blocker is the text that tells why Windows cannot shrink, empty when it can.
+# after_windows_mib is the free space right after Windows: a shrink adds to it, so
+# Windows gets smaller by --size minus this.
+partitioner_api_dualboot() {
+	local disk="$1" free_mib max_mib min_mib used_mib win blocker groups="[]" tail_mib=0 span after
+	used_mib="$(df -B1M --output=used / 2>/dev/null | tail -n 1 | tr -dc 0-9)"
+	min_mib=$(( ${used_mib:-0} * 5 / 4 + 1024 ))
+	# Windows first: parted (the free-space probe) can make udev probe the disk again, and
+	# lsblk shows no file system types until it is done.
+	win="$(install_detect_windows "$disk" 2>/dev/null | sed -n 's/^windows=//p')"
+	blocker="$(install_dualboot_blocker "$disk")"
+	free_mib="$(install_largest_free_mib "$disk")"
+	max_mib="${free_mib:-0}"
+	if [[ -n "$win" ]] && span="$(install_part_span "$disk" "$win")"; then
+		after="$(install_free_region_at "$disk" "${span##* }")" && tail_mib=$(( ${after##* } - ${after%% *} ))
+	fi
+	if [[ -z "$blocker" && -n "$win" && -n "$span" ]]; then
+		local wsize wmin shrink_mib
+		wsize="$(blockdev --getsize64 "$win" 2>/dev/null || echo 0)"
+		wmin="$(install_windows_min_bytes "$win")"
+		if (( wmin > 0 )); then
+			shrink_mib=$(( (wsize - wmin) / 1048576 - 8192 ))
+			(( shrink_mib < 0 )) && shrink_mib=0
+			# The engine frees 18 MiB more than --size.
+			(( tail_mib + shrink_mib - 18 > max_mib )) && max_mib=$(( tail_mib + shrink_mib - 18 ))
+		fi
+	fi
+	# The free-space probes above can start a udev probe: wait, then read the Linux file systems.
+	udevadm settle >/dev/null 2>&1 || true
+	local parts bytes fstypes
+	while IFS=$'\t' read -r parts bytes fstypes; do
+		[[ -n "$parts" ]] || continue
+		groups="$(jq -c --arg p "$parts" --argjson b "$bytes" --arg f "$fstypes" \
+			'. + [{parts: ($p | split(",")), size: $b, fs: ($f | split("+") | map(select(. != "-")))}]' <<<"$groups")"
+	done < <(install_linux_groups "$disk")
+	jq -n --arg windows "$win" --argjson free "$free_mib" --argjson min "$min_mib" --argjson max "$max_mib" \
+		--argjson after "$tail_mib" --arg blocker "$blocker" --argjson replace "$groups" \
+		'{windows: $windows, free_mib: $free, after_windows_mib: $after, min_new_mib: $min, max_new_mib: $max, blocker: $blocker, replace: $replace}'
 }
 
 partitioner_help() {
@@ -937,6 +1253,8 @@ partitioner_help() {
 	             uefi-dualboot only: install in place of these adjacent
 	             partitions of another Linux install (erased); Windows is
 	             not changed
+	    --progress  only the percentages on stdout, one per line;
+	                the other messages go to stderr
 	    --yes    required to actually modify the target
 
 	Encrypted root (LUKS), as the build framework's CRYPTROOT_* switches.
@@ -964,9 +1282,21 @@ partitioner_help() {
 	  armbian-install bootloader --target /dev/mmcblk1 --yes   # to SD/eMMC
 	    writes the running system's u-boot; the interactive TUI offers it too
 
+	Copy this system as it is (raw copy of the boot media) - all of the target is lost:
+	  armbian-install clone --target /dev/mmcblk1 --yes [--verify] [--progress] [--spi]
+	    copies up to the end of the last partition; then power off and remove
+	    the source media, because both disks have the same IDs
+	    refused when the board cannot start from the target on its own;
+	    --spi writes ${BOOTLOADER_NAME:-u-boot} to the SPI flash after the copy, where the
+	    board needs it to start from the target (e.g. NVMe)
+
 	Machine-readable:
 	  armbian-install --api detect
+	  armbian-install --api clone-size                         # smallest clone target, bytes
+	  armbian-install --api clone-boot --target /dev/nvme0n1   # clone starts there: yes, spi or no
 	  armbian-install --api plan --target /dev/sdX --boot uefi --fs ext4
+	  armbian-install --api options --target /dev/sdX
+	    JSON: the boot modes, filesystems and dual-boot choices for the disk
 	EOF
 	# editorconfig-checker-enable
 }
@@ -993,6 +1323,8 @@ module_partitioner() {
 			partitioner_help ;;
 		"${commands[5]}")                 # bootloader -> flash u-boot only
 			shift; partitioner_cli_flash "$@" ;;
+		"${commands[6]}")                 # clone -> raw copy of the boot media
+			shift; partitioner_cli_clone "$@" ;;
 		--target)                         # bare flags from the shim -> CLI
 			partitioner_cli_install "$@" ;;
 		--api)                            # bare --api from the shim

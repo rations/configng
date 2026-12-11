@@ -415,12 +415,104 @@ setup() {
 	[ -e "$BATS_TEST_TMPDIR/modes" ]
 }
 
-@test "root disk: the findmnt fallback strips a btrfs subvolume suffix" {
+@test "root disk: findmnt gives the root without a btrfs subvolume suffix" {
 	blkid() { :; }
+	partitioner_is_block() { [[ "$1" == /dev/mmcblk0p1 ]]; }
 	findmnt() { case "$*" in *live*) ;; *--nofsroot*) echo /dev/mmcblk0p1 ;; *) echo "/dev/mmcblk0p1[/@]" ;; esac; }
-	lsblk() { [[ "${*: -1}" == /dev/mmcblk0p1 ]] && echo mmcblk0; }
+	lsblk() { [[ "${*: -1}" == /dev/mmcblk0p1 ]] && printf 'mmcblk0p1 part\nmmcblk0 disk\n'; }
 	run partitioner_root_disk
 	[ "$output" = "mmcblk0" ]
+}
+
+@test "root disk: a LUKS root gives the disk, not the partition under the mapping" {
+	findmnt() { echo /dev/root; }
+	partitioner_is_block() { return 1; }
+	blkid() { echo '/dev/mapper/armbian-root: UUID="1111-2222" TYPE="ext4"'; }
+	sed() { [[ "$*" == *root=* ]] && echo "UUID=1111-2222" || command sed "$@"; }
+	lsblk() { [[ "${*: -1}" == /dev/mapper/armbian-root ]] && printf 'armbian-root crypt\nvda3 part\nvda disk\n'; }
+	run partitioner_root_disk
+	[ "$output" = "vda" ]
+}
+
+@test "root disks: an LV over two disks lists both, once each" {
+	findmnt() { echo ext4; }
+	partitioner_root_part() { echo /dev/mapper/vg-root; }
+	lsblk() { printf 'vg-root lvm\nsda2 part\nsda disk\nvg-root lvm\nsdb1 part\nsdb disk\nsda3 part\nsda disk\n'; }
+	run partitioner_root_disks
+	[ "$output" = $'sda\nsdb' ]
+}
+
+@test "root disks: a failed lookup fails, also with no disk in the output" {
+	findmnt() { echo ext4; }
+	partitioner_root_part() { echo /dev/mapper/vg-root; }
+	lsblk() { return 1; }
+	run partitioner_root_disks
+	[ "$status" -ne 0 ]
+	lsblk() { printf 'vg-root lvm\n'; }
+	run partitioner_root_disks
+	[ "$status" -ne 0 ]
+	partitioner_root_part() { :; }
+	run partitioner_root_disks
+	[ "$status" -ne 0 ]
+}
+
+@test "root part: the mounted root wins over an older clone with the same UUID" {
+	blkid() { printf '/dev/sdb2: UUID="5555-6666" TYPE="ext4"\n/dev/mmcblk0p2: UUID="5555-6666" TYPE="ext4"\n'; }
+	sed() { [[ "$*" == *root=* ]] && echo "UUID=5555-6666" || command sed "$@"; }
+	findmnt() { echo /dev/mmcblk0p2; }
+	partitioner_is_block() { [[ "$1" == /dev/mmcblk0p2 ]]; }
+	run partitioner_root_part
+	[ "$output" = /dev/mmcblk0p2 ]
+}
+
+@test "root disks: a btrfs root on two disks lists both" {
+	partitioner_root_part() { echo /dev/sda2; }
+	findmnt() { echo "btrfs 7777-8888"; }
+	partitioner_btrfs_members() { [[ "$1" == 7777-8888 ]] && printf '/dev/sda2\n/dev/sdb1\n'; }
+	lsblk() { local d; for d in "${@: -2}"; do printf '%s part\n%s disk\n' "${d#/dev/}" "$(sed 's/[0-9]*$//' <<<"${d#/dev/}")"; done; }
+	run partitioner_root_disks
+	[ "$output" = $'sda\nsdb' ]
+	run partitioner_clone_disk
+	[ "$status" -eq 2 ]
+}
+
+@test "root disks: an unknown filesystem or btrfs member list fails" {
+	partitioner_root_part() { echo /dev/sda2; }
+	lsblk() { printf 'sda2 part\nsda disk\n'; }
+	findmnt() { :; }
+	run partitioner_root_disks
+	[ "$status" -ne 0 ]
+	findmnt() { echo btrfs; }
+	run partitioner_root_disks
+	[ "$status" -ne 0 ]
+	findmnt() { echo "btrfs 7777-8888"; }
+	partitioner_btrfs_members() { return 1; }
+	run partitioner_root_disks
+	[ "$status" -ne 0 ]
+}
+
+@test "clone-size: a failed disk lookup is refused" {
+	partitioner_root_disk() { echo sda; }
+	partitioner_root_disks() { return 1; }
+	run partitioner_api clone-size
+	[ "$status" -eq "$INSTALL_EX_NODEV" ]
+}
+
+@test "clone-size: a system on two disks is refused" {
+	partitioner_root_disk() { echo sda; }
+	partitioner_root_disks() { printf 'sda\nsdb\n'; }
+	run partitioner_api clone-size
+	[ "$status" -eq "$INSTALL_EX_USAGE" ]
+}
+
+@test "root disk: LVM on LUKS gives the disk" {
+	findmnt() { echo /dev/root; }
+	partitioner_is_block() { return 1; }
+	blkid() { echo '/dev/mapper/vg-root: UUID="3333-4444" TYPE="ext4"'; }
+	sed() { [[ "$*" == *root=* ]] && echo "UUID=3333-4444" || command sed "$@"; }
+	lsblk() { [[ "${*: -1}" == /dev/mapper/vg-root ]] && printf 'vg-root lvm\ncryptlvm crypt\nnvme0n1p3 part\nnvme0n1 disk\n'; }
+	run partitioner_root_disk
+	[ "$output" = "nvme0n1" ]
 }
 
 @test "fs packages: btrfs installs btrfs-progs and armbian-snapshots together, without a question" {
@@ -505,4 +597,293 @@ setup() {
 	run partitioner_ensure_fs_tool btrfs 0
 	[ "$status" -eq 0 ]
 	[ ! -e "$BATS_TEST_TMPDIR/updated" ]
+}
+
+# ---- clone: split boot detection ----
+
+_boot_mocks() {
+	# BOOT_MOUNTED / BOOT_FSTAB: "<mountpoint>=<source>" lines. DISKS: "<dev>=<disk>".
+	findmnt() {
+		local mp="${*: -1}" src
+		if [[ " $* " == *" --fstab "* ]]; then src="$(sed -n "s|^$mp=||p" <<<"${BOOT_FSTAB:-}")"
+		else src="$(sed -n "s|^$mp=||p" <<<"${BOOT_MOUNTED:-}")"; fi
+		[[ -n "$src" ]] && echo "$src"
+	}
+	findfs() { [[ "$1" == UUID=boot ]] && echo /dev/mmcblk0p1; }
+	lsblk() {
+		local dev="${*: -1}" d
+		d="$(sed -n "s|^$dev=||p" <<<"${DISKS:-}")"
+		[[ -n "$d" ]] || return 32
+		printf '%s part\n%s disk\n' "${dev#/dev/}" "$d"
+	}
+}
+
+@test "boot elsewhere: /boot on the root disk is one disk" {
+	_boot_mocks
+	BOOT_MOUNTED="/boot=/dev/nvme0n1p1"; DISKS="/dev/nvme0n1p1=nvme0n1"
+	run partitioner_boot_elsewhere nvme0n1
+	[ "$status" -eq 1 ]
+}
+
+@test "boot elsewhere: a mounted boot media on SD is a split install" {
+	_boot_mocks
+	BOOT_MOUNTED="/media/boot-media=/dev/mmcblk0p1"; DISKS="/dev/mmcblk0p1=mmcblk0"
+	run partitioner_boot_elsewhere nvme0n1
+	[ "$status" -eq 0 ]
+	[ "$output" = mmcblk0 ]
+}
+
+@test "boot elsewhere: a nofail boot media only in fstab is a split install" {
+	_boot_mocks
+	BOOT_FSTAB=$'/boot=/media/boot-media/boot\n/media/boot-media=UUID=boot'; DISKS="/dev/mmcblk0p1=mmcblk0"
+	run partitioner_boot_elsewhere nvme0n1
+	[ "$status" -eq 0 ]
+	[ "$output" = mmcblk0 ]
+}
+
+@test "boot elsewhere: an fstab boot media that is absent is a failed lookup" {
+	_boot_mocks
+	BOOT_FSTAB="/media/boot-media=UUID=gone"
+	run partitioner_boot_elsewhere nvme0n1
+	[ "$status" -eq 2 ]
+}
+
+@test "boot elsewhere: a failed lsblk is a failed lookup" {
+	_boot_mocks
+	BOOT_MOUNTED="/boot=/dev/mmcblk0p1"
+	run partitioner_boot_elsewhere nvme0n1
+	[ "$status" -eq 2 ]
+}
+
+@test "clone boot: a self-contained mode means the clone starts" {
+	partitioner_modes_for() { echo "uefi"; }
+	[ "$(partitioner_clone_boot "" sda)" = yes ]
+	partitioner_modes_for() { echo "emmc sd"; }
+	[ "$(partitioner_clone_boot mmc mmcblk1)" = yes ]
+	partitioner_modes_for() { echo "spi standalone sd"; }
+	[ "$(partitioner_clone_boot nvme nvme0n1)" = yes ]
+	partitioner_modes_for() { echo "native sd"; }
+	[ "$(partitioner_clone_boot usb sda)" = yes ]
+}
+
+@test "clone boot: SPI flash without u-boot needs the SPI write" {
+	partitioner_modes_for() { echo "mtd sd split-emmc"; }
+	[ "$(partitioner_clone_boot nvme nvme0n1)" = spi ]
+}
+
+@test "clone boot: boot on the current media, or no mode, means no" {
+	partitioner_modes_for() { echo "sd split-emmc"; }
+	[ "$(partitioner_clone_boot nvme nvme0n1)" = no ]
+	partitioner_modes_for() { echo "standalone sd"; }
+	[ "$(partitioner_clone_boot usb sda)" = no ]
+	partitioner_modes_for() { echo ""; }
+	[ "$(partitioner_clone_boot nvme nvme0n1)" = no ]
+}
+
+# A block device as clone target, and stubs up to the copy.
+_clone_setup() {
+	local d
+	for d in /dev/loop0 /dev/sda /dev/vda /dev/nvme0n1 /dev/mmcblk0; do [[ -b "$d" ]] && { dev="$d"; break; }; done
+	[[ -n "${dev:-}" ]] || skip "no block device to point --target at"
+	findmnt() { echo ext4; }
+	partitioner_clone_disk() { echo "${dev#/dev/}"; }
+	install_ufs_host_of() { return 1; }
+	partitioner_boot_elsewhere() { return 1; }
+	partitioner_target_role() { [[ "$1" == "$dev" ]] && echo "${ROLE:-nvme}"; }
+	install_run_clone() { echo copied >>"$BATS_TEST_TMPDIR/log"; }
+	partitioner_cli_flash() { echo "flash $* tran=${INSTALL_TARGET_TRAN:-}" >>"$BATS_TEST_TMPDIR/log"; }
+	install_mtd_holds() { return 1; }
+	: >"$BATS_TEST_TMPDIR/log"
+}
+
+@test "cli: clone to a target the board cannot start from is refused before any copy" {
+	local dev=""
+	_clone_setup
+	partitioner_modes_for() { echo "sd split-emmc"; }
+	run partitioner_cli_clone --target "$dev" --yes
+	[ "$status" -eq "$INSTALL_EX_USAGE" ]
+	[[ "$output" == *"cannot start from"* ]]
+	[ ! -s "$BATS_TEST_TMPDIR/log" ]
+}
+
+@test "cli: clone that needs SPI is refused without --spi" {
+	local dev=""
+	_clone_setup
+	partitioner_modes_for() { echo "mtd sd"; }
+	run partitioner_cli_clone --target "$dev" --yes
+	[ "$status" -eq "$INSTALL_EX_USAGE" ]
+	[[ "$output" == *"--spi"* ]]
+	[ ! -s "$BATS_TEST_TMPDIR/log" ]
+}
+
+@test "cli: clone --spi writes u-boot to SPI after the copy, stdout only percentages" {
+	local dev=""
+	_clone_setup
+	partitioner_modes_for() { echo "mtd sd"; }
+	install_run_clone() { echo copied >>"$BATS_TEST_TMPDIR/log"; echo 100; }
+	partitioner_cli_flash() { echo "Writing u-boot..."; echo "flash $* tran=${INSTALL_TARGET_TRAN:-}" >>"$BATS_TEST_TMPDIR/log"; }
+	partitioner_cli_clone --target "$dev" --spi --progress --yes >"$BATS_TEST_TMPDIR/out" 2>"$BATS_TEST_TMPDIR/err"
+	[ "$(cat "$BATS_TEST_TMPDIR/log")" = $'copied\nflash --target mtd --yes tran=nvme' ]
+	[ "$(cat "$BATS_TEST_TMPDIR/out")" = "100" ]
+	grep -q "Writing u-boot" "$BATS_TEST_TMPDIR/err"
+}
+
+@test "cli: a failed clone does not write SPI" {
+	local dev=""
+	_clone_setup
+	partitioner_modes_for() { echo "mtd sd"; }
+	install_run_clone() { return 7; }
+	run partitioner_cli_clone --target "$dev" --spi --yes
+	[ "$status" -eq 7 ]
+	[ ! -s "$BATS_TEST_TMPDIR/log" ]
+}
+
+@test "cli: clone where the board starts from the target needs no --spi" {
+	local dev=""
+	_clone_setup
+	partitioner_modes_for() { echo "emmc sd"; }
+	run partitioner_cli_clone --target "$dev" --yes
+	[ "$status" -eq 0 ]
+	[ "$(cat "$BATS_TEST_TMPDIR/log")" = copied ]
+}
+
+@test "cli: clone to SATA writes the SPI image for SATA" {
+	local dev=""
+	_clone_setup
+	partitioner_modes_for() { echo "mtd sd"; }
+	ROLE=sata partitioner_cli_clone --target "$dev" --spi --yes >/dev/null 2>&1
+	[ "$(cat "$BATS_TEST_TMPDIR/log")" = $'copied\nflash --target mtd --yes tran=sata' ]
+}
+
+@test "cli: clone resolves a /dev/disk/by-id link before the checks" {
+	local dev=""
+	_clone_setup
+	partitioner_modes_for() { [[ "$1" == nvme ]] && echo "emmc sd"; }
+	ln -s "$dev" "$BATS_TEST_TMPDIR/by-id-link"
+	run partitioner_cli_clone --target "$BATS_TEST_TMPDIR/by-id-link" --yes
+	[ "$status" -eq 0 ]
+	[ "$(cat "$BATS_TEST_TMPDIR/log")" = copied ]
+}
+
+@test "cli: clone --spi keeps a SPI flash that holds this u-boot already" {
+	local dev=""
+	_clone_setup
+	partitioner_modes_for() { echo "mtd sd"; }
+	install_mtd_holds() { return 0; }
+	run partitioner_cli_clone --target "$dev" --spi --yes
+	[ "$status" -eq 0 ]
+	[ "$(cat "$BATS_TEST_TMPDIR/log")" = copied ]
+	[[ "$output" == *"holds this u-boot already"* ]]
+}
+
+@test "cli: clone --spi to USB tells to try another USB port" {
+	local dev=""
+	_clone_setup
+	partitioner_modes_for() { echo "mtd sd"; }
+	ROLE=usb run partitioner_cli_clone --target "$dev" --spi --yes
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"another USB port"* ]]
+	ROLE=nvme run partitioner_cli_clone --target "$dev" --spi --yes
+	[[ "$output" != *"another USB port"* ]]
+}
+
+@test "mtd holds: each u-boot file at the start of a partition, else no" {
+	local d="$BATS_TEST_TMPDIR/ub" spi="$BATS_TEST_TMPDIR/mtd"
+	mkdir -p "$d" "$spi"
+	head -c 4096 /dev/urandom >"$d/idbloader-spi.img"
+	head -c 8192 /dev/urandom >"$d/u-boot.itb"
+	{ cat "$d/idbloader-spi.img"; head -c 1000 /dev/zero; } >"$spi/mtd0"
+	head -c 4096 /dev/zero >"$spi/mtd1"
+	{ cat "$d/u-boot.itb"; head -c 1000 /dev/zero; } >"$spi/mtd2"
+	_install_mtd_devs() { printf '%s\n' "$spi/mtd0" "$spi/mtd1" "$spi/mtd2"; }
+	install_mtd_holds "$d"
+	# Another u-boot.itb: write.
+	head -c 8192 /dev/urandom >"$d/u-boot.itb"
+	run install_mtd_holds "$d"
+	[ "$status" -eq 1 ]
+	# The selected image only.
+	run install_mtd_holds "$d" "$d/idbloader-spi.img"
+	[ "$status" -eq 0 ]
+	# Nothing to compare: write.
+	run install_mtd_holds "$BATS_TEST_TMPDIR/none"
+	[ "$status" -eq 1 ]
+	_install_mtd_devs() { :; }
+	run install_mtd_holds "$d" "$d/idbloader-spi.img"
+	[ "$status" -eq 1 ]
+}
+
+@test "cli: clone --spi fails when the declared SPI image is missing" {
+	local dev=""
+	_clone_setup
+	partitioner_modes_for() { echo "mtd sd"; }
+	install_mtd_image() { return 1; }
+	install_mtd_holds() { echo holds >>"$BATS_TEST_TMPDIR/log"; return 0; }
+	run partitioner_cli_clone --target "$dev" --spi --yes
+	[ "$status" -eq "$INSTALL_EX_BOOTLOADER" ]
+	[ "$(cat "$BATS_TEST_TMPDIR/log")" = copied ]
+}
+
+# A block device for --target, and stubs that let partitioner_cli_install reach the engine.
+_progress_setup() {
+	local d
+	for d in /dev/loop0 /dev/sda /dev/vda /dev/nvme0n1 /dev/mmcblk0; do [[ -b "$d" ]] && { dev="$d"; break; }; done
+	[[ -n "${dev:-}" ]] || skip "no block device to point --target at"
+	install_disk_in_use() { return 1; }
+	partitioner_ensure_fs_tool() { return 0; }
+	install_dualboot_needs_shrink() { return 1; }
+	install_run_dualboot() { printf '0\n50\n100\n'; }
+	install_run_scenario() { printf '0\n50\n100\n'; }
+	INSTALL_EXCLUDE="$BATS_TEST_TMPDIR/exclude"
+	: >"$INSTALL_EXCLUDE"
+}
+
+@test "cli: --progress puts only the percentages on stdout (dual-boot)" {
+	local dev=""
+	_progress_setup
+	partitioner_cli_install --target "$dev" --boot uefi-dualboot --fs ext4 --size 16 --progress --yes \
+		>"$BATS_TEST_TMPDIR/out" 2>"$BATS_TEST_TMPDIR/err"
+	[ "$(cat "$BATS_TEST_TMPDIR/out")" = $'0\n50\n100' ]
+	grep -q "alongside Windows" "$BATS_TEST_TMPDIR/err"
+	grep -qx "Done." "$BATS_TEST_TMPDIR/err"
+}
+
+@test "cli: --progress puts only the percentages on stdout (install)" {
+	local dev=""
+	_progress_setup
+	partitioner_cli_install --target "$dev" --boot uefi --fs ext4 --progress --yes \
+		>"$BATS_TEST_TMPDIR/out" 2>"$BATS_TEST_TMPDIR/err"
+	[ "$(cat "$BATS_TEST_TMPDIR/out")" = $'0\n50\n100' ]
+	grep -q "Installing Armbian to" "$BATS_TEST_TMPDIR/err"
+}
+
+@test "cli: without --progress the messages stay on stdout" {
+	local dev=""
+	_progress_setup
+	partitioner_cli_install --target "$dev" --boot uefi-dualboot --fs ext4 --size 16 --yes \
+		>"$BATS_TEST_TMPDIR/out" 2>"$BATS_TEST_TMPDIR/err"
+	grep -q "alongside Windows" "$BATS_TEST_TMPDIR/out"
+	grep -qx "Done." "$BATS_TEST_TMPDIR/out"
+	grep -qx "100" "$BATS_TEST_TMPDIR/out"
+}
+
+@test "cli: --progress with a failure: the error goes to stderr" {
+	local dev=""
+	_progress_setup
+	install_run_dualboot() { echo 10; return 7; }
+	local rc=0
+	partitioner_cli_install --target "$dev" --boot uefi-dualboot --fs ext4 --size 16 --progress --yes \
+		>"$BATS_TEST_TMPDIR/out" 2>"$BATS_TEST_TMPDIR/err" || rc=$?
+	[ "$rc" -eq 7 ]
+	[ "$(cat "$BATS_TEST_TMPDIR/out")" = "10" ]
+	grep -q "Failed (code 7)" "$BATS_TEST_TMPDIR/err"
+}
+
+@test "cli: --progress keeps package messages off stdout" {
+	local dev=""
+	_progress_setup
+	partitioner_ensure_fs_tool() { echo "Installing f2fs-tools ..."; }
+	partitioner_cli_install --target "$dev" --boot uefi --fs f2fs --progress --yes \
+		>"$BATS_TEST_TMPDIR/out" 2>"$BATS_TEST_TMPDIR/err"
+	[ "$(cat "$BATS_TEST_TMPDIR/out")" = $'0\n50\n100' ]
+	grep -q "Installing f2fs-tools" "$BATS_TEST_TMPDIR/err"
 }

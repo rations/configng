@@ -678,10 +678,17 @@ install_transfer_rootfs() {
 		rsync -ax --delete --info=progress2 --no-inc-recursive --exclude-from="$exclude" "$src" "$dest" \
 			| stdbuf -oL tr '\r' '\n' \
 			| stdbuf -oL sed -u -n 's/.*to-chk=\([0-9]*\)\/\([0-9]*\).*/\1 \2/p' \
-			| stdbuf -oL awk -v lo="$lo" -v hi="$hi" '
-				{ if ($2 > 0) { p = lo + int((hi-lo)*($2-$1)/$2);
-				                if (p > hi) p = hi;
-				                if (p != last) { print p; fflush(); last = p } } }' >&"$pfd"
+			| {
+				# Bash, not awk: mawk (the awk of Debian and Ubuntu) reads its input in
+				# blocks, and the percentages come only at the end of the copy.
+				local r t p last="$lo"
+				while read -r r t; do
+					[[ "$r" =~ ^[0-9]+$ && "$t" =~ ^[0-9]+$ ]] && ((t > 0)) || continue
+					p=$((lo + (hi - lo) * (t - r) / t))
+					if ((p > hi)); then p=$hi; fi
+					if ((p != last)); then echo "$p"; last=$p; fi
+				done
+			} >&"$pfd"
 		# editorconfig-checker-enable
 		echo "${PIPESTATUS[0]}" >"$rc_file"
 	}
@@ -938,12 +945,14 @@ install_mtd_image() {
 	# BOOTLOADER_MTD_IMAGE and BOOTLOADER_MTD_IMAGE_SATA in platform_install.sh.
 	# A SATA image can switch a shared M.2 slot to SATA, so use it only for a
 	# SATA disk. Echo nothing when the board declares no image.
+	# INSTALL_TARGET_TRAN names the transport of the disk to boot when <rootfs_mount> is
+	# not on it (clone: the copy is not mounted).
 	# Fail when the declared image is missing: the writer's own choice can be the wrong image.
 	[[ -n "${BOOTLOADER_MTD_IMAGE:-}" ]] || return 0
 	local image="$2/$BOOTLOADER_MTD_IMAGE"
 	if [[ -n "${BOOTLOADER_MTD_IMAGE_SATA:-}" ]]; then
 		local boot="$1/boot" tran; [[ -d "$boot" ]] || boot="$1"
-		tran="$(_install_rootfs_tran "$boot")"
+		tran="${INSTALL_TARGET_TRAN:-$(_install_rootfs_tran "$boot")}"
 		# install_detect_targets also counts ata as SATA. An unknown transport (NFS,
 		# overlay) is not a SATA disk: keep the default image.
 		case "$tran" in
@@ -956,6 +965,39 @@ install_mtd_image() {
 		return 1
 	fi
 	echo "$image"
+}
+
+# MTD partitions as character devices. Overridable in tests.
+_install_mtd_devs() {
+	awk -F: '/^mtd[0-9]+:/ { print "/dev/" $1 }' /proc/mtd 2>/dev/null
+}
+
+install_mtd_holds() {
+	# install_mtd_holds <uboot_dir> [image]
+	# Return 0 when the SPI flash already holds the u-boot files, each one at the
+	# start of an MTD partition. A clone then skips the SPI write: on some boards the
+	# write also erases the saved u-boot settings (for example the MAC address).
+	# [image]: the one image that install_mtd_image selected. Else the SPI files of
+	# <uboot_dir>. Return 1 when a file differs, or when there is no file to compare.
+	local dir="$1" image="${2:-}" f m size hit
+	local -a files=() devs=()
+	if [[ -n "$image" ]]; then
+		files=("$image")
+	else
+		for f in "$dir"/idbloader-spi.img "$dir"/u-boot.itb "$dir"/rkspi_loader*.img "$dir"/u-boot-rockchip-spi*.bin; do
+			[[ -f "$f" ]] && files+=("$f")
+		done
+	fi
+	mapfile -t devs < <(_install_mtd_devs)
+	((${#files[@]} > 0 && ${#devs[@]} > 0)) || return 1
+	for f in "${files[@]}"; do
+		size="$(stat -c %s "$f" 2>/dev/null)" || return 1
+		hit=0
+		for m in "${devs[@]}"; do
+			cmp -s -n "$size" "$f" "$m" 2>/dev/null && { hit=1; break; }
+		done
+		[[ "$hit" == 1 ]] || return 1
+	done
 }
 
 install_write_bootloader() {
@@ -1020,6 +1062,10 @@ install_grub_install() {
 		grub_cmd="grub-install --target=$arch_target --efi-directory=/boot/efi --bootloader-id=Armbian"
 		if [[ "$mode" == dualboot ]]; then
 			install_enable_os_prober "$rootfs"
+			# Ubuntu's grub-install also writes /EFI/BOOT/BOOTX64.EFI by default.
+			# Here that file belongs to Windows: keep it.
+			chroot "$rootfs" grub-install --help 2>/dev/null | grep -q -- --no-extra-removable \
+				&& grub_cmd+=" --no-extra-removable"
 		else
 			grub_cmd+=" --removable"
 		fi
@@ -1347,14 +1393,19 @@ install_shrink_windows() {
 	# Leave 16MiB slack past the shrunk fs, then round the end UP to a 1 MiB
 	# boundary so the partition created in the freed space starts aligned
 	# (a misaligned start makes parted warn and prompt, and hurts performance).
+	# The parted end is inclusive: end on the byte before the boundary.
 	new_end_b=$(( start_b + new_bytes + 16 * 1024 * 1024 ))
-	new_end_b=$(( (new_end_b + 1048575) / 1048576 * 1048576 ))
+	new_end_b=$(( (new_end_b + 1048575) / 1048576 * 1048576 - 1 ))
 	# parted refuses to shrink a partition non-interactively even with --script;
 	# ---pretend-input-tty answers its Yes/No prompts (data-loss, closest-location).
 	printf 'Yes\nYes\n' | parted ---pretend-input-tty "$disk" unit B resizepart "$pnum" "${new_end_b}B" >>"$INSTALL_LOG" 2>&1 \
 		|| { install_log ERR "shrink: resizepart $pnum to ${new_end_b}B failed"; return "$INSTALL_EX_PARTITION"; }
 	partprobe "$disk" >>"$INSTALL_LOG" 2>&1 || true
 	udevadm settle >>"$INSTALL_LOG" 2>&1 || true
+	# Grow NTFS into the slack. NTFS keeps a backup boot sector at the end of
+	# the volume; Windows and ntfsfix look for it at the end of the partition.
+	ntfsresize -f "$win" <<<'y' >>"$INSTALL_LOG" 2>&1 \
+		|| { install_log ERR "shrink: ntfsresize could not grow $win to its partition"; return "$INSTALL_EX_PARTITION"; }
 }
 
 install_create_free_partition() {
@@ -1900,6 +1951,16 @@ install_source_crypt_names() {
 	return 0
 }
 
+install_initrd_rebuild_needed() {
+	# install_initrd_rebuild_needed <crypt> - true when the target needs a new
+	# initramfs also for ext4. A live boot's initramfs comes from the image:
+	# a crypt image's initramfs waits for the image's LUKS root.
+	[[ "$1" == 1 ]] || _install_live_boot || [[ -n "$(install_source_crypt_names)" ]]
+}
+
+# Overridable in tests. Impure: reads the live-boot run directory.
+_install_live_boot() { [[ -d /run/live ]]; }
+
 install_crypt_configure_target() {
 	# install_crypt_configure_target <rootfs> <luks_partition> <keyfile>
 	# Write the target's crypttab, keyfile, initramfs and dropbear settings.
@@ -2173,7 +2234,7 @@ install_run_scenario() {
 		# of an encrypted running system, which the target cannot unlock.
 		install_crypt_configure_target "$mp" "$luks_dev" "$keyfile" || { rc=$INSTALL_EX_BOOTCFG; break; }
 		local initrd_force=0
-		{ [[ "$crypt" == 1 ]] || [[ -n "$(install_source_crypt_names)" ]]; } && initrd_force=1
+		install_initrd_rebuild_needed "$crypt" && initrd_force=1
 		if [[ "$copy_boot" == 1 ]]; then
 			install_update_initramfs "$mp" "$fs" "$initrd_force" || { rc=$INSTALL_EX_BOOTCFG; break; }
 		fi
@@ -2337,7 +2398,7 @@ install_run_split() {
 
 		install_crypt_configure_target "$mp" "$luks_dev" "$keyfile" || { rc=$INSTALL_EX_BOOTCFG; break; }
 		local initrd_force=0
-		{ [[ "$crypt" == 1 ]] || [[ -n "$(install_source_crypt_names)" ]]; } && initrd_force=1
+		install_initrd_rebuild_needed "$crypt" && initrd_force=1
 		# Module root fs (btrfs/f2fs) needs its driver in the eMMC /boot initramfs.
 		# Fatal on failure - see install_run_scenario's identical guard.
 		install_update_initramfs "$mp" "$fs" "$initrd_force" || { rc=$INSTALL_EX_BOOTCFG; break; }
@@ -2497,7 +2558,7 @@ install_run_dualboot() {
 		install_gen_fstab "$root_uuid" "$fs" "$boot_uuid" ext4 "$esp_uuid" >"$mp/etc/fstab" || { rc=$INSTALL_EX_BOOTCFG; break; }
 		install_crypt_configure_target "$mp" "$luks_dev" "$keyfile" || { rc=$INSTALL_EX_BOOTCFG; break; }
 		local initrd_force=0
-		{ [[ "$crypt" == 1 ]] || [[ -n "$(install_source_crypt_names)" ]]; } && initrd_force=1
+		install_initrd_rebuild_needed "$crypt" && initrd_force=1
 		# Fatal on failure - see install_run_scenario's identical guard.
 		install_update_initramfs "$mp" "$fs" "$initrd_force" || { rc=$INSTALL_EX_BOOTCFG; break; }
 		echo 95
@@ -2525,6 +2586,308 @@ install_run_dualboot() {
 }
 
 # ---- entrypoint dispatch (for `armbian-config module_install_engine ...`) ----
+
+# ---- clone: raw copy of the boot media ---------------------------------------
+#
+# Copy the running system's whole disk (bootloader area, partition table and all
+# partitions) to a target disk, up to the end of the last partition. The first-run
+# wizard offers it before the root filesystem grows, so the copy stays small.
+# The source filesystems are frozen during the copy, so the copy is consistent.
+
+install_clone_span() {
+	# install_clone_span <sfdisk_json> [sector_size]
+	# Print "<bytes> <label> <sector_size>": the bytes up to the end of the last
+	# partition, the table type (gpt or dos) and the logical sector size. sfdisk
+	# before util-linux 2.39 prints no sectorsize: pass it from sysfs.
+	local json="$1" sec="${2:-}"
+	local out
+	out="$(jq -r --arg sec "$sec" '
+		.partitiontable as $t
+		| ($t.partitions // []) as $p
+		| if ($p | length) == 0 then empty else
+			(if $sec != "" then ($sec | tonumber) else ($t.sectorsize // 512) end) as $s
+			| "\(([$p[] | .start + .size] | max) * $s) \($t.label) \($s)"
+		end' <<<"$json" 2>/dev/null)"
+	[[ -n "$out" ]] || { install_log ERR "clone: no partitions in the source table"; return "$INSTALL_EX_NODEV"; }
+	echo "$out"
+}
+
+install_clone_gpt_tail() {
+	# install_clone_gpt_tail <disk> <sector_size>
+	# The bytes the backup GPT needs at the end of a disk: the entry array of the
+	# primary header (entries x entry size, whole sectors) and one header sector.
+	local disk="$1" sec="$2" sig n size
+	sig="$(dd if="$disk" bs="$sec" skip=1 count=1 2>/dev/null | head -c 8)"
+	[[ "$sig" == "EFI PART" ]] || { install_log ERR "clone: no GPT header on $disk"; return "$INSTALL_EX_NODEV"; }
+	read -r n size <<<"$(od -An -tu4 -j "$((sec + 80))" -N8 "$disk" 2>/dev/null)"
+	if ! [[ "$n" =~ ^[0-9]+$ && "$size" =~ ^[0-9]+$ ]] || ((n == 0 || size < 128)); then
+		install_log ERR "clone: bad GPT entry array on $disk"; return "$INSTALL_EX_NODEV"
+	fi
+	echo "$((((n * size + sec - 1) / sec + 1) * sec))"
+}
+
+install_clone_check() {
+	# install_clone_check <span_bytes> <source_sector> <target_bytes> <target_sector> [tail_bytes]
+	# The target must hold the span, with the same logical sector size: a partition
+	# table counts in sectors, so a copy to a 4Kn disk from a 512-byte disk breaks it.
+	# tail_bytes: room after the span, for GPT the backup table (install_clone_gpt_tail).
+	local span="$1" ssec="$2" tbytes="$3" tsec="$4" need=$(($1 + ${5:-0}))
+	if [[ "$ssec" != "$tsec" ]]; then
+		install_log ERR "clone: sector size differs (source $ssec, target $tsec bytes)"
+		return "$INSTALL_EX_USAGE"
+	fi
+	if ((tbytes < need)); then
+		install_log ERR "clone: target too small ($tbytes bytes, need $need)"
+		return "$INSTALL_EX_NOSPACE"
+	fi
+}
+
+install_clone_mounts() {
+	# install_clone_mounts <disk> [lsblk_raw]
+	# The mount points to freeze: one per mounted filesystem on <disk> (also through
+	# LUKS), deepest first. lsblk MOUNTPOINT shows one mount per device, so a btrfs
+	# with several subvolume mounts is frozen once. Swap is not frozen.
+	# Fails when lsblk fails: an unknown mount must not stay writable during the copy.
+	local disk="$1" raw="${2:-}"
+	[[ -n "$raw" ]] || raw="$(lsblk -nr -o MOUNTPOINT "$disk" 2>/dev/null)" || return "$INSTALL_EX_USAGE"
+	# lsblk -r escapes a space as \x20.
+	# No mounts: grep finds no line. That is a success, also with pipefail.
+	# A mount can show twice, for example an LV over two partitions: freeze it once.
+	{ grep -v -e '^$' -e '^\[SWAP\]$' <<<"$raw" || true; } | sed 's/\\x20/ /g' | awk '!seen[$0]++ { print length($0) "\t" $0 }' | sort -rn | cut -f2-
+}
+
+install_clone_copy() {
+	# install_clone_copy <source_disk> <target_disk> <bytes> [progress_fd] [lo] [hi]
+	# dd the first <bytes> of the source to the target, with integer percentages
+	# (lo..hi) to progress_fd for a gauge.
+	local src="$1" dst="$2" bytes="$3" pfd="${4:-1}" lo="${5:-0}" hi="${6:-100}"
+	# No temp file: the source is frozen, and a file in /tmp could block.
+	# The page cache of the whole disk can hold old blocks: the filesystems write
+	# through their partition devices, which have their own cache. Drop it first.
+	# The source is frozen: no new old blocks come during the copy.
+	local rc
+	blockdev --flushbufs "$src" 2>/dev/null || true
+	# The copy starts now: dd reports its first percentage only after a second.
+	echo "$lo" >&"$pfd"
+	{
+		# editorconfig-checker-disable
+		dd if="$src" of="$dst" bs=4M count="$bytes" iflag=count_bytes,fullblock oflag=direct conv=fsync status=progress 2>&1 >/dev/null \
+			| stdbuf -oL tr '\r' '\n' \
+			| {
+				# Bash, not awk: mawk (the awk of Debian and Ubuntu) reads its input in
+				# blocks, and the percentages come only at the end of the copy.
+				local line p last="$lo"
+				while IFS= read -r line; do
+					if [[ "$line" =~ ^([0-9]+)\ bytes ]]; then
+						p=$((lo + (hi - lo) * BASH_REMATCH[1] / bytes))
+						if ((p > hi)); then p=$hi; fi
+						if ((p != last)); then echo "$p"; last=$p; fi
+					elif [[ -n "${line//[[:space:]]/}" ]]; then
+						echo "$line" >>"$INSTALL_LOG"
+					fi
+				done
+			} >&"$pfd"
+		# editorconfig-checker-enable
+		rc="${PIPESTATUS[0]}"
+	}
+	[[ "$rc" == 0 ]] || { install_log ERR "clone: dd exit $rc"; return "$INSTALL_EX_TRANSFER"; }
+}
+
+install_clone_verify() {
+	# install_clone_verify <source_disk> <target_disk> <bytes>
+	# Read both back and compare. A page cache of the whole disk can answer from
+	# memory with old blocks: drop both first.
+	local src="$1" dst="$2" bytes="$3"
+	blockdev --flushbufs "$src" "$dst" 2>/dev/null || true
+	cmp -n "$bytes" "$src" "$dst" >>"$INSTALL_LOG" 2>&1 \
+		|| { install_log ERR "clone: the target differs from the source"; return "$INSTALL_EX_VERIFY"; }
+}
+
+install_gpt_alt_lba() {
+	# install_gpt_alt_lba <disk>
+	# Echo the backup header LBA that the primary GPT header names. Read past the page
+	# cache: the check must see the disk. A file on tmpfs refuses O_DIRECT: read it plain.
+	local ss
+	ss="$(blockdev --getss "$1" 2>/dev/null)" || return 1
+	{ dd if="$1" bs="$ss" skip=1 count=1 iflag=direct 2>/dev/null || dd if="$1" bs="$ss" skip=1 count=1 2>/dev/null; } \
+		| od -An -tu8 -j32 -N8 | tr -d ' '
+}
+
+install_partuuid_refs() {
+	# install_partuuid_refs
+	# Echo the IDs that the running system names, lower case, one per line: the
+	# kernel command line, fstab, crypttab, the text files in /boot and the UEFI
+	# boot entries. A clone keeps these PARTUUIDs, so it starts like the source.
+	# Return 1 on UEFI when the boot entries cannot be read.
+	local efi=""
+	if [[ -d /sys/firmware/efi ]]; then
+		efi="$(efibootmgr -v 2>/dev/null)" || return 1
+	fi
+	{
+		cat /proc/cmdline /etc/fstab /etc/crypttab 2>/dev/null
+		grep -rIhs . /boot 2>/dev/null
+		[[ -z "$efi" ]] || echo "$efi"
+	} | grep -oiE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | tr 'A-F' 'a-f' | sort -u
+}
+
+install_clone_new_ids() {
+	# install_clone_new_ids <refs>
+	# Filter an "sfdisk -d" table: drop the disk GUID and each partition GUID that
+	# <refs> does not name. sfdisk then writes new random GUIDs. Two disks with the
+	# same GUIDs confuse tools that look a partition up by its ID.
+	awk -v refs="$1" '
+		BEGIN { n = split(refs, a, "\n"); for (i = 1; i <= n; i++) keep[a[i]] = 1 }
+		/^label-id:/ { next }
+		match($0, /uuid=[0-9A-Fa-f-]+/) {
+			if (!(tolower(substr($0, RSTART + 5, RLENGTH - 5)) in keep)) sub(/, *uuid=[0-9A-Fa-f-]+/, "")
+		}
+		{ print }'
+}
+
+install_clone_fix_table() {
+	# install_clone_fix_table <source_disk> <target_disk> <label> [refs_file]
+	# A GPT names the last sector of its disk, and has a backup header there. The
+	# copy has the values of the source. Write the table of the source to the target
+	# again: sfdisk then uses the size of the target. "sfdisk --relocate" is not
+	# enough: on a smaller target sfdisk sees no GPT, only the protective MBR, and
+	# writes nothing. Then read the primary header back: a disk can lose the write.
+	# The target gets new GPT GUIDs, except the PARTUUIDs that the system names.
+	# <refs_file> has these PARTUUIDs, or "all" to keep all partition GUIDs.
+	local src="$1" dst="$2" label="$3" refs_file="${4:-}"
+	if [[ "$label" == gpt ]]; then
+		local dump table last try refs
+		dump="$(sfdisk -d "$src" 2>>"$INSTALL_LOG")" || dump=""
+		if [[ -s "$refs_file" ]]; then refs="$(<"$refs_file")"; else refs="$(install_partuuid_refs)" || refs=all; fi
+		if [[ "$refs" == all ]]; then
+			install_log WARN "clone: cannot read the UEFI boot entries: the partitions keep their GUIDs"
+			refs="$(grep -oiE 'uuid=[0-9a-f-]+' <<<"$dump" | cut -d= -f2 | tr 'A-F' 'a-f')"
+		fi
+		table="$(sed '/^last-lba:/d; /^device:/d' <<<"$dump" | install_clone_new_ids "$refs")"
+		[[ "$table" == *"label: gpt"* ]] || { install_log ERR "clone: cannot read the GPT of $src"; return "$INSTALL_EX_PARTITION"; }
+		last=$(($(blockdev --getsz "$dst") * 512 / $(blockdev --getss "$dst") - 1))
+		for try in 1 2; do
+			sfdisk -q --wipe never --wipe-partitions never --no-reread --no-tell-kernel "$dst" <<<"$table" >>"$INSTALL_LOG" 2>&1 \
+				|| { install_log ERR "clone: cannot write the GPT on $dst"; return "$INSTALL_EX_PARTITION"; }
+			blockdev --flushbufs "$dst" 2>/dev/null || true
+			[[ "$(install_gpt_alt_lba "$dst")" == "$last" ]] && break
+			if [[ "$try" == 2 ]]; then
+				install_log ERR "clone: the GPT on $dst does not end at its last sector after two writes. The disk can be faulty"
+				return "$INSTALL_EX_PARTITION"
+			fi
+			install_log WARN "clone: the GPT on $dst does not end at its last sector, writing it again"
+		done
+	fi
+	blockdev --rereadpt "$dst" >>"$INSTALL_LOG" 2>&1 || partprobe "$dst" >>"$INSTALL_LOG" 2>&1 || true
+}
+
+install_run_clone() {
+	# install_run_clone <source_disk> <target_disk> [verify] [progress_fd]
+	# Copy the source disk to the target: checks, freeze, copy, optional compare,
+	# thaw, backup GPT. Both disks then have the same filesystem IDs (a GPT target
+	# gets new GPT GUIDs): the caller tells the user to remove the source before the next boot.
+	local src="$1" dst="$2" verify="${3:-0}" pfd="${4:-1}"
+	[[ -b "$src" ]] || { install_log ERR "clone: source '$src' is not a block device"; return "$INSTALL_EX_NODEV"; }
+	[[ -b "$dst" ]] || { install_log ERR "clone: target '$dst' is not a block device"; return "$INSTALL_EX_NODEV"; }
+	[[ "$(readlink -f "$src")" != "$(readlink -f "$dst")" ]] || { install_log ERR "clone: target is the source disk"; return "$INSTALL_EX_USAGE"; }
+	[[ "$dst" != /dev/mtdblock* ]] || { install_log ERR "clone: '$dst' is SPI/MTD flash, not a valid target"; return "$INSTALL_EX_NODEV"; }
+	! install_ufs_reserved_lu "$(readlink -f "$dst")" || { install_log ERR "clone: '$dst' is a UFS boot or vendor LU, not a valid target"; return "$INSTALL_EX_NODEV"; }
+	! install_disk_in_use "$dst" || { install_log ERR "clone: '$dst' is in use (mounted, swap, or lsblk failed) - refusing to modify it"; return "$INSTALL_EX_USAGE"; }
+
+	local ssec tsec span label tbytes
+	ssec="$(blockdev --getss "$src")"; tsec="$(blockdev --getss "$dst")"
+	read -r span label _ <<<"$(install_clone_span "$(sfdisk --json "$src" 2>/dev/null)" "$ssec")" || return "$INSTALL_EX_NODEV"
+	[[ -n "$span" ]] || return "$INSTALL_EX_NODEV"
+	tbytes="$(blockdev --getsize64 "$dst")"
+	local tail=0
+	if [[ "$label" == gpt ]]; then tail="$(install_clone_gpt_tail "$src" "$ssec")" || return; fi
+	install_clone_check "$span" "$ssec" "$tbytes" "$tsec" "$tail" || return
+
+	# Writes to a frozen filesystem block until the thaw: also the log. Log to /run
+	# while frozen, append the lines to the real log after the thaw.
+	local real_log="$INSTALL_LOG" mounts=() list rc=0 stuck
+	list="$(install_clone_mounts "$src")" \
+		|| { install_log ERR "clone: cannot list the mounts of $src"; return "$INSTALL_EX_USAGE"; }
+	[[ -z "$list" ]] || mapfile -t mounts <<<"$list"
+	INSTALL_LOG="$(mktemp -p /run armbian-install-clone.XXXXXX)" || INSTALL_LOG=/dev/null
+	# A failed thaw exits the subshell with 79. It also writes the mounts it
+	# cannot restore here, for the message: the exit status does not need the file.
+	local thaw_failed=79
+	stuck="$(mktemp -p /run armbian-install-clone-stuck.XXXXXX)" || stuck=/dev/null
+	# The PARTUUIDs that the copied files name: read while the source is frozen.
+	local refs
+	refs="$(mktemp -p /run armbian-install-clone-refs.XXXXXX)" || refs=""
+	# A subshell with its own trap: an error or a signal never leaves a filesystem
+	# frozen, and the caller's traps stay as they are.
+	(
+		# "f:<mount>" is frozen, "r:<mount>" is remounted read-only.
+		# A mount is recorded before it changes: a signal during the change
+		# still leaves a record for the thaw.
+		frozen=()
+		# shellcheck disable=SC2329 # called by the trap
+		thaw() {
+			local i e out left=()
+			for ((i = ${#frozen[@]} - 1; i >= 0; i--)); do
+				e="${frozen[$i]}"
+				if [[ "$e" == f:* ]]; then
+					# "Invalid argument": not frozen, the freeze did not happen.
+					out="$(LC_ALL=C fsfreeze -u "${e#f:}" 2>&1)" || [[ "$out" == *"Invalid argument"* ]] \
+						|| { left=("$e" "${left[@]}"); install_log ERR "clone: cannot thaw ${e#f:}: $out"; }
+				else
+					mount -o remount,rw "${e#r:}" 2>>"$INSTALL_LOG" \
+						|| { left=("$e" "${left[@]}"); install_log ERR "clone: cannot remount ${e#r:} read-write"; }
+				fi
+			done
+			frozen=("${left[@]}")
+			((${#frozen[@]} == 0)) && return 0
+			printf '%s\n' "${frozen[@]#?:}" >"$stuck" 2>/dev/null || true
+			return 1
+		}
+		trap 'thaw || exit "$thaw_failed"' EXIT
+		trap 'exit 130' INT TERM HUP
+		sync
+		for m in "${mounts[@]}"; do
+			# The filesystem (not only this mount) is read-only: no writes during the
+			# copy, and it stays read-only. A read-only bind of a writable one is frozen.
+			[[ ",$(findmnt -no FS-OPTIONS --mountpoint "$m" 2>/dev/null)," == *,ro,* ]] && continue
+			frozen+=("f:$m")
+			fsfreeze -f "$m" 2>>"$INSTALL_LOG" && continue
+			# vfat (the EFI partition, /boot/firmware) cannot freeze: read-only during the copy.
+			frozen[-1]="r:$m"
+			mount -o remount,ro "$m" 2>>"$INSTALL_LOG" && continue
+			unset 'frozen[-1]'
+			install_log ERR "clone: cannot freeze or remount $m read-only"; exit "$INSTALL_EX_TRANSFER"
+		done
+		[[ -z "$refs" ]] || install_partuuid_refs >"$refs" || echo all >"$refs"
+		if [[ "$verify" == 1 ]]; then
+			install_clone_copy "$src" "$dst" "$span" "$pfd" 0 60 || exit
+			echo 61 >&"$pfd"
+			install_clone_verify "$src" "$dst" "$span" || exit
+			echo 90 >&"$pfd"
+		else
+			install_clone_copy "$src" "$dst" "$span" "$pfd" 0 90 || exit
+		fi
+	) || rc=$?
+	# A filesystem still frozen: a write to the real log can block. Keep the log in /run.
+	if [[ "$rc" == "$thaw_failed" || -s "$stuck" ]]; then
+		[[ -z "$refs" ]] || rm -f "$refs"
+		local names=""
+		[[ -s "$stuck" ]] && names="$(tr '\n' ' ' <"$stuck")"
+		echo "clone: still frozen or read-only: ${names:-a source filesystem}. Log: $INSTALL_LOG" >&2
+		INSTALL_LOG="$real_log"
+		return "$INSTALL_EX_TRANSFER"
+	fi
+	[[ "$stuck" == /dev/null ]] || rm -f "$stuck"
+	if [[ "$INSTALL_LOG" == /run/* ]]; then
+		cat "$INSTALL_LOG" >>"$real_log" 2>/dev/null; rm -f "$INSTALL_LOG"
+	fi
+	INSTALL_LOG="$real_log"
+	[[ "$rc" == 0 ]] || { [[ -z "$refs" ]] || rm -f "$refs"; return "$rc"; }
+	install_clone_fix_table "$src" "$dst" "$label" "$refs" || rc=$?
+	[[ -z "$refs" ]] || rm -f "$refs"
+	[[ "$rc" == 0 ]] || return "$rc"
+	echo 100 >&"$pfd"
+	install_log INFO "clone: copied $span bytes from $src to $dst"
+}
 
 module_install_engine() {
 	local commands

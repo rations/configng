@@ -41,6 +41,19 @@ for app in armbian-imager.desktop "Armbian Imager.desktop"; do
 		favorites="${favorites}, '${app}'"
 	fi
 done
+# VS Code (mid tier): the new file name, else the old one.
+for app in com.microsoft.VSCode.desktop code.desktop; do
+	if [ -f "/usr/share/applications/${app}" ]; then
+		favorites="${favorites}, '${app}'"
+		break
+	fi
+done
+# Discord: amd64 only.
+for app in thunderbird.desktop discord.desktop; do
+	if [ -f "/usr/share/applications/${app}" ]; then
+		favorites="${favorites}, '${app}'"
+	fi
+done
 
 # Tray icons. Debian and Ubuntu use different UUIDs. GNOME skips a missing one.
 extensions="'appindicatorsupport@rgcjonas.gmail.com', 'ubuntu-appindicators@ubuntu.com'"
@@ -131,6 +144,36 @@ cat >> "$keys" <<- EOF
 echo "user-db:user
 system-db:local" >> $profile
 
+# App grid folders: GNOME's defaults, plus Armbian Config and the Ubuntu
+# repository, driver and language tools in System, and Characters and
+# Xournal++ in Utilities.
+# GNOME writes its own defaults only when this list is empty.
+# GNOME 47+ ships the folder names. Older GNOME: the gnome-menus name for
+# Utilities, a plain name for System.
+dirs=/usr/share/desktop-directories
+system_name="name='X-GNOME-Shell-System.directory'\ntranslate=true"
+[ -f "$dirs/X-GNOME-Shell-System.directory" ] || system_name="name='System'\ntranslate=false"
+utilities_name="name='X-GNOME-Shell-Utilities.directory'\ntranslate=true"
+if [ ! -f "$dirs/X-GNOME-Shell-Utilities.directory" ]; then
+	if [ -f "$dirs/X-GNOME-Utilities.directory" ]; then
+		utilities_name="name='X-GNOME-Utilities.directory'\ntranslate=true"
+	else
+		utilities_name="name='Utilities'\ntranslate=false"
+	fi
+fi
+cat > /etc/dconf/db/local.d/00-app-folders <<- EOF
+	[org/gnome/desktop/app-folders]
+	folder-children=['System', 'Utilities']
+
+	[org/gnome/desktop/app-folders/folders/System]
+	$(printf '%b' "$system_name")
+	apps=['nm-connection-editor.desktop', 'org.gnome.DejaDup.desktop', 'org.gnome.baobab.desktop', 'org.gnome.DiskUtility.desktop', 'im-config.desktop', 'org.gnome.Logs.desktop', 'org.freedesktop.MalcontentControl.desktop', 'org.gnome.Sysprof.desktop', 'org.gnome.SystemMonitor.desktop', 'org.gnome.tweaks.desktop', 'software-properties-gtk.desktop', 'software-properties-drivers.desktop', 'gnome-language-selector.desktop', 'configng.desktop']
+
+	[org/gnome/desktop/app-folders/folders/Utilities]
+	$(printf '%b' "$utilities_name")
+	apps=['org.gnome.Decibels.desktop', 'org.gnome.Connections.desktop', 'org.gnome.Papers.desktop', 'org.gnome.Evince.desktop', 'org.gnome.FileRoller.desktop', 'org.gnome.font-viewer.desktop', 'org.gnome.Loupe.desktop', 'org.gnome.seahorse.Application.desktop', 'org.gnome.Seahorse.desktop', 'org.gnome.Characters.desktop', 'com.github.xournalpp.xournalpp.desktop']
+EOF
+
 dconf update
 
 # Clean up any leftover gnome-ubuntu-panel.desktop hider stub. An
@@ -154,7 +197,32 @@ if [ -f /usr/share/applications/org.gnome.Ptyxis.desktop ]; then
 	EOF
 fi
 
+# No donation reminder notification, where GNOME has one.
+if grep -qs donation-reminder-enabled /usr/share/glib-2.0/schemas/org.gnome.settings-daemon.plugins.housekeeping.gschema.xml; then
+	cat > /usr/share/glib-2.0/schemas/90_armbian-housekeeping.gschema.override <<- EOF
+		[org.gnome.settings-daemon.plugins.housekeeping]
+		donation-reminder-enabled=false
+	EOF
+fi
+
 #compile schemas
 if [ -d /usr/share/glib-2.0/schemas ]; then
 	glib-compile-schemas /usr/share/glib-2.0/schemas
+fi
+
+# GNOME Software: apps from Flathub and from the apt repositories.
+if command -v gnome-software > /dev/null; then
+	# Icons for apt apps. appstream downloads only the metadata by default.
+	icons_conf=/etc/apt/apt.conf.d/60armbian-appstream-icons
+	if [ ! -f "$icons_conf" ]; then
+		cat > "$icons_conf" <<- APT
+		Acquire::IndexTargets::deb::DEP-11-icons::DefaultEnabled "true";
+		Acquire::IndexTargets::deb::DEP-11-icons-hidpi::DefaultEnabled "true";
+		APT
+		apt-get update -qq > /dev/null 2>&1
+	fi
+	if command -v flatpak > /dev/null; then
+		flatpak remote-add --system --if-not-exists flathub \
+			https://dl.flathub.org/repo/flathub.flatpakrepo 2> /dev/null
+	fi
 fi

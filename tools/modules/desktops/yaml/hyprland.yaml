@@ -25,6 +25,8 @@ tiers:
       - qtwayland5
       - fonts-font-awesome
       - fonts-noto-core
+      # Chinese, Japanese and Korean on every tier. Full adds Noto CJK.
+      - fonts-droid-fallback
       - fonts-jetbrains-mono
       - gnome-themes-extra
       - papirus-icon-theme
@@ -82,6 +84,11 @@ tiers:
       # Terminal workspace. Autostart runs "herdr server", and Super+Ctrl+Return
       # and Super+Ctrl+K open it.
       - herdr
+      # Tool version manager. The Omarchy bash config activates it.
+      - mise
+      # Passwordless installs from the menu (omarchy-pkg-add-curated) and
+      # installs started without a terminal run through pkexec.
+      - pkexec
     packages_remove:
       - terminator
   mid:
@@ -99,6 +106,9 @@ tiers:
       - fd-find
       - ripgrep
       - plocate
+      # Thumbnails in the background and theme pickers: images, videos.
+      - libvips-tools
+      - ffmpegthumbnailer
     # Not in Omarchy: it has imv, mpv and its own tools.
     packages_remove:
       - browser
@@ -107,6 +117,7 @@ tiers:
       - loupe
       - vlc
       - file-roller
+      - xournalpp
       - transmission-gtk
       - mesa-utils
       - vulkan-tools
@@ -114,6 +125,7 @@ tiers:
       - glmark2-es2-wayland
       - glmark2-x11
       - glmark2-es2-x11
+      - thunderbird
   full:
     # The Omarchy base set (upstream install/omarchy-base.packages, Debian
     # names from the armbian-hyprland-shell deps.map) and the tools that the
@@ -168,7 +180,6 @@ tiers:
       - fcitx5-table-extra
       - fd-find
       - ffmpeg
-      - ffmpegthumbnailer
       - fido2-tools
       - fontconfig
       - fonts-ia-writer
@@ -214,7 +225,6 @@ tiers:
       - libreoffice
       - librsvg2-common
       - libsecret-1-0
-      - libvips-tools
       - libyaml-0-2
       - localsend
       - lua5.1
@@ -223,7 +233,6 @@ tiers:
       - man-db
       - mesa-vulkan-drivers
       - minisign
-      - mise
       - monologue
       - moonlight-qt
       - mpv
@@ -308,6 +317,10 @@ tier_overrides:
     architectures:
       amd64: { packages_remove: [update-manager, software-properties-gtk] }
       arm64: { packages_remove: [update-manager, software-properties-gtk] }
+  mid:
+    # The shell has the Discord web app: no second Discord entry.
+    architectures:
+      amd64: { packages_remove: [discord] }
   full:
     architectures:
       amd64:

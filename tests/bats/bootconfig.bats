@@ -427,6 +427,12 @@ _extlinux_fixture() {
 	_install_rootfs_tran() { :; }
 	run install_write_bootloader mtd /dev/mtdblock0 "$TMP" "$dir" mtdblock0
 	[ "$output" = "args=5:$dir/spi.bin" ]
+	# A clone names the target transport: it wins over the running /boot.
+	_install_rootfs_tran() { echo mmc; }
+	INSTALL_TARGET_TRAN=sata run install_write_bootloader mtd /dev/mtdblock0 "$TMP" "$dir" mtdblock0
+	[ "$output" = "args=5:$dir/spi-sata.bin" ]
+	INSTALL_TARGET_TRAN=nvme run install_write_bootloader mtd /dev/mtdblock0 "$TMP" "$dir" mtdblock0
+	[ "$output" = "args=5:$dir/spi.bin" ]
 	# A declared image missing from the package fails before the writer runs.
 	rm "$dir/spi-sata.bin"
 	_install_rootfs_tran() { echo sata; }
@@ -846,4 +852,46 @@ _extlinux_fixture() {
 	f="$TMP/cmdline.txt"; printf 'console=serial0,115200 rootwait\n' >"$f"
 	run install_rewrite_rpi_cmdline "$f" "UUID=x"
 	[ "$status" -eq 71 ]
+}
+
+# --- grub-install command line -----------------------------------------------
+
+# Stubs for install_grub_install: chroot records the command it would run.
+_grub_stubs() {
+	mountpoint() { return 0; }
+	mount() { :; }
+	umount() { :; }
+	install_enable_os_prober() { :; }
+	install_setup_grub_firstboot() { :; }
+	uname() { echo x86_64; }
+	chroot() {
+		if [[ "$2" == grub-install && "$3" == --help ]]; then
+			echo "$GRUB_HELP"
+		elif [[ "$4" == grub-install* ]]; then
+			echo "$4" >"$TMP/grub_cmd"
+		fi
+	}
+}
+
+@test "grub: dual-boot keeps the EFI fallback where grub-install can (Ubuntu)" {
+	_grub_stubs
+	GRUB_HELP="      --no-extra-removable   Do not install bootloader code to the removable"
+	install_grub_install "$TMP" dualboot
+	[[ "$(cat "$TMP/grub_cmd")" == *" --no-extra-removable"* ]]
+	[[ "$(cat "$TMP/grub_cmd")" != *" --removable"* ]]
+}
+
+@test "grub: dual-boot without the option (Debian) adds nothing" {
+	_grub_stubs
+	GRUB_HELP="      --removable            the installation device is removable."
+	install_grub_install "$TMP" dualboot
+	[[ "$(cat "$TMP/grub_cmd")" != *"removable"* ]]
+}
+
+@test "grub: a sole-OS install writes the EFI fallback" {
+	_grub_stubs
+	GRUB_HELP="      --no-extra-removable   Do not install bootloader code to the removable"
+	install_grub_install "$TMP" solo
+	[[ "$(cat "$TMP/grub_cmd")" == *" --removable"* ]]
+	[[ "$(cat "$TMP/grub_cmd")" != *"--no-extra-removable"* ]]
 }

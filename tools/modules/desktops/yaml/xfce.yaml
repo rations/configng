@@ -35,6 +35,8 @@ tiers:
       - gtk2-engines-murrine
       - gtk2-engines-pixbuf
       - gvfs-backends
+      # Secret Service: lightdm PAM unlocks the login keyring.
+      - gnome-keyring
       - libpam-gnome-keyring
       - lm-sensors
       - mousepad
@@ -51,6 +53,13 @@ tiers:
       - network-manager-gnome
       - xdg-user-dirs
       - xdg-user-dirs-gtk
+
+  mid:
+    # Xfce has Mousepad and Ristretto (xfce4-goodies); xfce.sh makes them
+    # the default apps.
+    packages_remove:
+      - gnome-text-editor
+      - loupe
 
 # Devuan (sysvinit): applied after the Debian base release's block. PipeWire
 # is started by systemd user units on Debian; without systemd, PulseAudio
@@ -176,7 +185,7 @@ releases:
       - ubuntu-session
 
   resolute:
-    # Ubuntu 26.04 LTS — same as questing; pavumeter still absent.
+    # Ubuntu 26.04 LTS.
     architectures: [arm64, amd64, armhf, riscv64]
     packages:
       # Without a polkit agent, admin actions fail with no password prompt.
@@ -190,7 +199,5 @@ releases:
     packages_remove:
       - pulseaudio
       - pulseaudio-module-bluetooth
-      # pavumeter remains absent from the Ubuntu archive (dropped in plucky).
-      - pavumeter
     packages_uninstall:
       - ubuntu-session

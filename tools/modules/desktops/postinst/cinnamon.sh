@@ -35,6 +35,10 @@ install -Dv /dev/null $profile
 # deconf dump org/nemo/ > nemo_backup
 # deconf dump org/cinnamon/ > cinnamon_desktop_backup
 
+# The terminal: gnome-terminal (cinnamon.yaml). An older install can have
+# only another x-terminal-emulator: branding runs again without installs.
+cinnamon_terminal=$(command -v gnome-terminal || readlink -f /usr/bin/x-terminal-emulator)
+
 echo "[org/nemo/list-view]
 default-visible-columns=['name', 'size', 'type', 'date_modified', 'owner', 'permissions']
 
@@ -84,10 +88,10 @@ primary-color='#456789'
 secondary-color='#FFFFFF'
 
 [org/cinnamon/desktop/applications/terminal]
-exec='/usr/bin/terminator'
+exec='${cinnamon_terminal}'
 
 [org/cinnamon/desktop/default-applications/terminal]
-exec='/usr/bin/terminator'
+exec='${cinnamon_terminal}'
 
 [org/cinnamon/desktop/interface]
 clock-show-date=true
@@ -143,6 +147,21 @@ plug-enabled=false
 switch-enabled=false
 tile-enabled=false
 unplug-enabled=false" >> $keys
+
+# Panel and menu launchers. The Cinnamon defaults name firefox, which is
+# not installed. Pin the file manager, the installed browsers and the
+# terminal (gnome-terminal, cinnamon.yaml).
+apps=(nemo.desktop)
+for app in chromium.desktop chromium-browser.desktop google-chrome.desktop org.gnome.Terminal.desktop; do
+	[ -f "/usr/share/applications/${app}" ] && apps+=("${app}")
+done
+gwl=/usr/share/cinnamon/applets/grouped-window-list@cinnamon.org
+if [ -d "$gwl" ]; then
+	printf '{"pinned-apps": {"override-props": true, "default": [%s]}}\n' \
+		"$(printf '"%s",' "${apps[@]}" | sed 's/,$//')" > "$gwl/settings-override.json"
+fi
+printf "[org/cinnamon]\nfavorite-apps=[%s, 'cinnamon-settings.desktop']\n" \
+	"$(printf "'%s'," "${apps[@]}" | sed 's/,$//; s/,/, /g')" > /etc/dconf/db/local.d/01-launchers
 
 echo "user-db:user
 system-db:local" >> $profile
