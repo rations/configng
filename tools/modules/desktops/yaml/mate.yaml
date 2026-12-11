@@ -74,6 +74,11 @@ devuan:
     # The Pivuan boot splash (plymouth theme) from the Pivuan apt repository; images made
     # before it get it here.
     - pivuan-plymouth-theme
+  # Apps as before Armbian's 2026-12 tier changes (common.yaml's devuan block has the rest).
+  tiers:
+    minimal:
+      packages_remove:
+        - gnome-keyring
 
 releases:
   bookworm:

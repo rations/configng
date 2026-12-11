@@ -54,6 +54,39 @@ devuan:
   # (the one https://dl.brave.com/install.sh sets up), installed by
   # module_desktops after the desktop. A failure there only skips the browser.
   brave_package: brave-origin
+  # Pivuan keeps its desktops' apps as they were before Armbian's tier changes of
+  # 2026-12 (the user's choice): Armbian's additions stay out, its drops stay in.
+  # armbian-netbird and opencode are apt.armbian.com only: they would break the install.
+  tiers:
+    minimal:
+      packages_remove:
+        - nala
+        - fastfetch           # the image has it (Pivuan logo); a desktop removal must not take it away
+        - armbian-netbird
+      packages:
+        - gir1.2-notify-0.7   # came with Terminator in common.yaml before
+    mid:
+      packages_remove:
+        - fd-find
+        - fzf
+        - gh
+        - git
+        - jq
+        - opencode
+        - pipx
+        - python3-venv
+        - ripgrep
+        - thunderbird         # full only, as before (below)
+        - xournalpp
+      packages:
+        - glmark2-es2-wayland
+        - glmark2-es2-x11
+        - glmark2-wayland
+        - glmark2-x11
+        - transmission-gtk
+    full:
+      packages:
+        - thunderbird
 
 tiers:
   minimal:

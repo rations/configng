@@ -86,7 +86,9 @@ TIERS_IN_ORDER = ("minimal", "mid", "full")
 # merged archive passes Debian's packages through, so a Devuan release uses
 # the definitions of its Debian base, followed by the top-level `devuan:`
 # blocks of common.yaml and the per-DE YAML (packages that need systemd, or
-# that differ on a sysvinit system).
+# that differ on a sysvinit system). A `devuan:` block can also have `tiers:`,
+# with `packages` and `packages_remove` per tier, walked minimal -> target
+# like the tiers (Pivuan keeps its desktops' apps when Armbian's tiers change).
 DEVUAN_BASE = {"daedalus": "bookworm", "excalibur": "trixie", "freia": "forky", "ceres": "sid"}
 
 
@@ -375,6 +377,18 @@ def parse_desktop(yaml_dir, de_name, release, arch, tier):
             for pkg in _as_list(devuan_data.get("packages")):
                 if pkg not in packages:
                     packages.append(pkg)
+        # Per tier: a package removed at mid can come back at full.
+        for t in _tiers_up_to(tier):
+            for src in (common, de_data):
+                tier_data = _as_dict(_as_dict(_as_dict(src.get("devuan")).get("tiers")).get(t))
+                for pkg in _as_list(tier_data.get("packages_remove")):
+                    devuan_removes.add(pkg)
+                    if pkg in packages:
+                        packages.remove(pkg)
+                for pkg in _as_list(tier_data.get("packages")):
+                    devuan_removes.discard(pkg)
+                    if pkg not in packages:
+                        packages.append(pkg)
 
     # 5. packages_uninstall is collected from minimal-tier (common + DE) +
     #    release-level packages_uninstall. The remove path uses this to purge
